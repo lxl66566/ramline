@@ -1,23 +1,17 @@
 //! ramline: memory monitor for a command and its spawned process tree.
 
-mod cli;
-#[cfg(all(test, target_os = "linux", feature = "admin-tests"))]
-mod ebpf_tests;
-mod engine;
-#[cfg(all(test, windows, feature = "admin-tests"))]
-mod etw_tests;
-mod model;
-mod monitor;
-mod output;
-
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use clap::Parser as _;
 use log::info;
+use ramline::{
+    cli::Cli,
+    engine::{Engine, Target},
+    monitor::default_backend,
+    output,
+};
 use spdlog::{Level, LevelFilter, Logger, sink::StdStreamSink};
-
-use crate::{cli::Cli, engine::Target};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -52,8 +46,8 @@ fn run(cli: &Cli) -> Result<u8> {
         Some(pid) => Target::Attach(pid),
         None => Target::Spawn(cli.command.clone()),
     };
-    let mut backend = monitor::default_backend();
-    let (report, exit_code) = engine::Engine::new(
+    let mut backend = default_backend();
+    let (report, exit_code) = Engine::new(
         &mut backend,
         target,
         Duration::from_millis(cli.interval),

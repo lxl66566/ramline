@@ -1,12 +1,13 @@
-//! Windows backend: ETW (ferrisetw2) for process-tree discovery, Win32 for
-//! sampling and termination.
+//! Windows backend: process-tree discovery via ETW, Win32 sampling and
+//! termination.
 //!
-//! Discovery uses a `UserTrace` session on the manifest provider
-//! Microsoft-Windows-Kernel-Process, keyword `WINEVENT_KEYWORD_PROCESS`
-//! (events 1=Start, 2=Stop, 15=Rundown). Events arrive up to ~1 s late: the
-//! session flush timer has 1 s granularity and a low-rate stream never fills
-//! a buffer. The engine's grace window and the sampler-based liveness probe
-//! absorb that delay.
+//! The ETW session on the Microsoft-Windows-Kernel-Process provider is
+//! admin-only. When ramline itself is elevated, the session runs
+//! in-process ([`etw`]); otherwise ramline keeps running with the user's
+//! normal token and delegates the session to the elevated
+//! `ramline-etw-helper` binary (launched through one UAC prompt, see
+//! [`helper`]), receiving the parsed lifecycle events over a named pipe
+//! ([`pipe`]). The monitored command is always spawned by ramline itself.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -14,23 +15,13 @@ use std::{
     iter::once,
     mem::size_of,
     os::windows::ffi::OsStringExt as _,
-    panic::AssertUnwindSafe,
     path::PathBuf,
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail};
 use crossfire::{MTx, Rx, mpsc::List};
-use ferrisetw2::{
-    EventRecord,
-    native::time::FileTime,
-    parser::Parser,
-    provider::Provider,
-    schema_locator::SchemaLocator,
-    trace::{TraceTrait as _, UserTrace},
-};
-use log::{debug, error};
+use log::debug;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, STILL_ACTIVE},
@@ -51,76 +42,15 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
-use self::job::Job;
+use self::{etw::RawEvent, helper::EtwHelper, job::Job};
 use super::{EventSource, MemorySample, ProcessEvent, ProcessOps, RootInfo, tree::TreeFilter};
 
+pub(crate) mod etw;
+mod helper;
 mod job;
+pub(crate) mod pipe;
 
 const BUF_LEN: u32 = 1024;
-
-/// Microsoft-Windows-Kernel-Process.
-const KERNEL_PROCESS_PROVIDER: u128 = 0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716;
-/// `WINEVENT_KEYWORD_PROCESS`: selects only the process lifecycle events.
-const KEYWORD_PROCESS: u64 = 0x10;
-const EVENT_PROCESS_START: u16 = 1;
-const EVENT_PROCESS_STOP: u16 = 2;
-const EVENT_PROCESS_RUNDOWN: u16 = 15;
-
-const SECONDS_BETWEEN_1601_AND_1970: i64 = 11_644_473_600;
-
-/// A process lifecycle event straight from the ETW callback, before tree
-/// filtering.
-#[derive(Debug)]
-enum RawEvent {
-    Start {
-        pid: u32,
-        ppid: u32,
-        /// Raw Windows filetime of process creation, when the event carries it.
-        create_time: Option<u64>,
-        /// NT device path (`\Device\HarddiskVolumeX\...`).
-        image: String,
-    },
-    Stop {
-        pid: u32,
-        exit_code: Option<i32>,
-        commit_peak_bytes: Option<u64>,
-    },
-}
-
-impl super::tree::Event for RawEvent {
-    fn pid(&self) -> u32 {
-        match self {
-            Self::Start { pid, .. } | Self::Stop { pid, .. } => *pid,
-        }
-    }
-
-    fn parent_pid(&self) -> Option<u32> {
-        match self {
-            Self::Start { ppid, .. } => Some(*ppid),
-            Self::Stop { .. } => None,
-        }
-    }
-}
-
-/// Owns the ETW session. Dropping the trace stops the session (ferrisetw2
-/// Drop = CloseTrace + ControlTrace STOP), which unblocks the processing
-/// thread; the thread is then joined.
-struct EtwTrace {
-    trace: Option<UserTrace>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Drop for EtwTrace {
-    fn drop(&mut self) {
-        drop(self.trace.take());
-        // No let-chains: rust-version is 1.85.
-        if let Some(thread) = self.thread.take() {
-            if let Err(e) = thread.join() {
-                error!("ETW processing thread panicked: {e:?}");
-            }
-        }
-    }
-}
 
 /// Windows backend. Process handles are opened lazily and cached per pid.
 pub struct WindowsBackend {
@@ -133,7 +63,10 @@ pub struct WindowsBackend {
     /// Filtered events waiting to be returned by `recv_timeout`.
     ready: VecDeque<ProcessEvent>,
     filter: Option<TreeFilter<RawEvent>>,
-    trace: Option<EtwTrace>,
+    /// The in-process ETW session (elevated ramline only).
+    trace: Option<etw::EtwTrace>,
+    /// The elevated helper connection (unelevated ramline).
+    helper: Option<EtwHelper>,
     /// Root pid and its full-access `CreateProcessW` handle (spawn mode).
     /// Kept out of `handles` so the sampler closing a dead entry cannot
     /// invalidate the exit-code read.
@@ -144,6 +77,7 @@ pub struct WindowsBackend {
 }
 
 impl WindowsBackend {
+    #[must_use]
     pub fn new() -> Self {
         let (raw_tx, raw_rx) = crossfire::mpsc::unbounded_blocking::<RawEvent>();
         Self {
@@ -154,6 +88,7 @@ impl WindowsBackend {
             ready: VecDeque::new(),
             filter: None,
             trace: None,
+            helper: None,
             root: None,
             job: None,
         }
@@ -290,53 +225,17 @@ impl Drop for WindowsBackend {
 }
 
 impl EventSource for WindowsBackend {
-    /// ETW requires elevation; start the session here, before any child is
-    /// spawned, so a failure cannot orphan a running process.
+    /// Bring the ETW session up before any child is spawned, so a failure
+    /// here cannot orphan a running process. Elevated ramline runs the
+    /// session in-process; unelevated ramline launches the elevated helper
+    /// through one UAC prompt.
     fn preflight(&mut self) -> Result<()> {
-        ensure_elevated()?;
-
-        let session = format!("ramline-{}", std::process::id());
-        let tx = self.raw_tx.clone();
-        let callback = move |record: &EventRecord, locator: &SchemaLocator| {
-            // Keep the callback cheap (TDH parsing + channel send): ProcessTrace
-            // delivery is serialized, so a slow callback loses buffers. A panic
-            // would unwind across the FFI boundary (abort); log it instead.
-            if let Err(e) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                if let Some(raw) = parse_event(record, locator) {
-                    let _ = tx.send(raw);
-                }
-            })) {
-                error!("ETW callback panicked: {e:?}");
-            }
-        };
-        let builder = Provider::by_guid(KERNEL_PROCESS_PROVIDER)
-            .any(KEYWORD_PROCESS)
-            .add_callback(callback);
-        // Always request a capture-state rundown at trace start: in attach
-        // mode it discovers already-running descendants, in spawn mode it
-        // picks up children spawned between process creation and session
-        // start. Event 15 feeds the same Start path; the TreeFilter dedups
-        // rundown Starts against live ones.
-        let builder = builder.request_capture_state();
-        let (trace, handle) = UserTrace::new()
-            .named(session.clone())
-            .enable(builder.build())
-            .start()
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to start ETW session `{session}`: {e:?}; ETW requires elevation, run \
-                     ramline as administrator (e.g. via sudo)"
-                )
-            })?;
-        let thread = std::thread::spawn(move || {
-            if let Err(e) = UserTrace::process_from_handle(handle) {
-                error!("ETW processing thread failed: {e:?}");
-            }
-        });
-        self.trace = Some(EtwTrace {
-            trace: Some(trace),
-            thread: Some(thread),
-        });
+        if is_elevated() {
+            let session = format!("ramline-{}", std::process::id());
+            self.trace = Some(etw::start_session(&session, self.raw_tx.clone())?);
+        } else {
+            self.helper = Some(helper::launch(&self.raw_tx)?);
+        }
         Ok(())
     }
 
@@ -637,61 +536,10 @@ fn push_quoted_arg(out: &mut String, arg: &str) {
     out.push('"');
 }
 
-fn ensure_elevated() -> Result<()> {
+/// Whether the current process token is elevated.
+fn is_elevated() -> bool {
     // Safety: no preconditions.
-    if unsafe { IsUserAnAdmin() }.as_bool() {
-        Ok(())
-    } else {
-        bail!(
-            "process monitoring on Windows uses ETW, which requires elevation; run ramline as \
-             administrator (e.g. `sudo ramline ...`)"
-        )
-    }
-}
-
-/// Parse the fields ramline needs out of a Kernel-Process event; `None` for
-/// events outside the process keyword selection.
-// pid/ppid are the domain names; similar_names does not apply here
-#[allow(clippy::similar_names)]
-fn parse_event(record: &EventRecord, locator: &SchemaLocator) -> Option<RawEvent> {
-    match record.event_id() {
-        EVENT_PROCESS_START | EVENT_PROCESS_RUNDOWN => {
-            let schema = locator.event_schema(record).ok()?;
-            let parser = Parser::create(record, &schema);
-            Some(RawEvent::Start {
-                pid: parser.try_parse("ProcessID").unwrap_or(0),
-                ppid: parser.try_parse("ParentProcessID").unwrap_or(0),
-                create_time: parse_create_time(&parser),
-                image: parser.try_parse("ImageName").unwrap_or_default(),
-            })
-        },
-        EVENT_PROCESS_STOP => {
-            let schema = locator.event_schema(record).ok()?;
-            let parser = Parser::create(record, &schema);
-            Some(RawEvent::Stop {
-                pid: parser.try_parse("ProcessID").unwrap_or(0),
-                exit_code: parser
-                    .try_parse::<u32>("ExitCode")
-                    .ok()
-                    .map(|c| i32::from_ne_bytes(c.to_ne_bytes())),
-                commit_peak_bytes: parser.try_parse("CommitPeak").ok(),
-            })
-        },
-        _ => None,
-    }
-}
-
-/// `CreateTime` is a FILETIME field; accept a plain integer too in case a
-/// schema version reports it as one.
-fn parse_create_time(parser: &Parser) -> Option<u64> {
-    if let Ok(t) = parser.try_parse::<u64>("CreateTime") {
-        return Some(t);
-    }
-    let ft = parser.try_parse::<FileTime>("CreateTime").ok()?;
-    // Exact roundtrip: unix nanos = raw filetime * 100 - epoch offset.
-    let nanos =
-        ft.as_unix_timestamp_nanos() + i128::from(SECONDS_BETWEEN_1601_AND_1970) * 1_000_000_000;
-    u64::try_from(nanos / 100).ok()
+    unsafe { IsUserAnAdmin() }.as_bool()
 }
 
 /// Process creation time of an opened handle as a raw filetime.

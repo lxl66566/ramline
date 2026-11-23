@@ -134,6 +134,7 @@ impl<T: EventSource + ProcessOps> Backend for T {}
 
 /// Construct the backend for the current platform.
 #[cfg(windows)]
+#[must_use]
 pub fn default_backend() -> impl Backend {
     windows::WindowsBackend::new()
 }

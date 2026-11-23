@@ -10,6 +10,12 @@ repository   = { workspace = true }
 license      = { workspace = true }
 keywords     = ["cli", "memory", "monitor", "profiler", "rss"]
 categories   = ["command-line-utilities"]
+default-run  = "ramline"
+
+[[bin]]
+name              = "ramline-etw-helper"
+path              = "src/bin/ramline-etw-helper.rs"
+required-features = ["etw-helper"]
 
 [dependencies]
 anyhow     = { workspace = true }
@@ -47,6 +53,9 @@ windows    = { workspace = true }
 # Live ETW integration tests (src/etw_tests.rs). Creating an ETW trace
 # session requires elevation; run these tests as administrator.
 admin-tests = []
+# Builds the `ramline-etw-helper` binary, which only functions on Windows.
+# Release packaging enables it for Windows targets only.
+etw-helper  = []
 
 [lints]
 workspace = true

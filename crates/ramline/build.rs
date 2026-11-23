@@ -5,24 +5,29 @@
 use anyhow::Context as _;
 
 fn main() -> anyhow::Result<()> {
-    let cargo_metadata::Metadata { packages, .. } = cargo_metadata::MetadataCommand::new()
-        .no_deps()
-        .exec()
-        .context("MetadataCommand::exec")?;
-    // Resolve the eBPF crates through the workspace metadata instead of
-    // hardcoding paths relative to this crate.
-    for name in ["ramline-ebpf", "ramline-ebpf-common"] {
-        println!(
-            "cargo:rerun-if-changed={}",
-            package_root(&packages, name)?.as_str()
-        );
-    }
+    // Only Linux builds embed the eBPF object. Other targets skip the
+    // workspace metadata query entirely (it is unnecessary outside a
+    // workspace layout).
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return Ok(());
     }
+    let cargo_metadata::Metadata { packages, .. } = cargo_metadata::MetadataCommand::new()
+        .no_deps()
+        .exec()
+        .context(
+            "failed to query workspace metadata for the ramline-ebpf crate; build ramline inside \
+             its workspace so the eBPF crates can be located",
+        )?;
+    // Resolve the eBPF crates through the workspace metadata instead of
+    // hardcoding paths relative to this crate.
+    let ebpf_root = package_root(&packages, "ramline-ebpf")?;
+    let ebpf_common_root = package_root(&packages, "ramline-ebpf-common")?;
+    for root in [ebpf_root, ebpf_common_root] {
+        println!("cargo:rerun-if-changed={}", root.as_str());
+    }
     let ebpf_package = aya_build::Package {
         name: "ramline-ebpf",
-        root_dir: package_root(&packages, "ramline-ebpf")?.as_str(),
+        root_dir: ebpf_root.as_str(),
         ..Default::default()
     };
     aya_build::build_ebpf([ebpf_package], aya_build::Toolchain::default())
@@ -37,5 +42,10 @@ fn package_root<'a>(
         .iter()
         .find(|cargo_metadata::Package { name: n, .. }| n.as_str() == name)
         .and_then(|cargo_metadata::Package { manifest_path, .. }| manifest_path.parent())
-        .with_context(|| format!("{name} package not found"))
+        .with_context(|| {
+            format!(
+                "{name} package not found in workspace metadata; the Linux build needs the \
+                 ramline-ebpf and ramline-ebpf-common workspace members"
+            )
+        })
 }

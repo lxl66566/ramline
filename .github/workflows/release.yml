@@ -37,16 +37,27 @@ jobs:
         env:
           LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
         run: cargo install bpf-linker --locked --version 0.13.0 --no-default-features --features llvm-23
-      - name: release rust project
+      # The ETW helper binary is gated behind the `etw-helper` feature and
+      # only ships with the Windows archives.
+      - name: release rust project (Windows)
+        if: runner.os == 'Windows'
         uses: lxl66566/rust-simple-release@main
         with:
           # Explicit: a virtual workspace has no root package to default to.
           package: ramline
+          features: etw-helper
+          targets: |
+            aarch64-pc-windows-msvc
+            x86_64-pc-windows-msvc
+      - name: release rust project (Unix)
+        if: runner.os != 'Windows'
+        uses: lxl66566/rust-simple-release@main
+        with:
+          package: ramline
+          bins: ramline
           targets: |
             aarch64-unknown-linux-gnu
             aarch64-unknown-linux-musl
-            aarch64-pc-windows-msvc
-            x86_64-pc-windows-msvc
             x86_64-unknown-linux-musl
             x86_64-unknown-linux-gnu
             aarch64-apple-darwin
