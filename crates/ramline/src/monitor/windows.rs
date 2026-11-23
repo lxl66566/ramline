@@ -442,6 +442,76 @@ impl ProcessOps for WindowsBackend {
     }
 }
 
+/// Extensions CreateProcessW can run: PE images directly, `.bat`/`.cmd`
+/// through its implicit cmd.exe wrapping. Other PATHEXT entries (.VBS,
+/// .PS1, ...) are skipped during resolution: they would fail to spawn.
+const SPAWNABLE_EXTS: [&str; 4] = ["exe", "com", "bat", "cmd"];
+
+/// PATHEXT default when the variable is unset.
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// Resolve a command token to an executable path the way a shell would:
+/// the current directory, then every PATH directory, trying the PATHEXT
+/// extensions in order. `None` keeps the token as-is, leaving CreateProcessW
+/// to produce its own error.
+fn resolve_program(token: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    // An unset or empty PATHEXT falls back to the system default.
+    let raw = std::env::var("PATHEXT").unwrap_or_default();
+    let raw = if raw.trim().is_empty() { DEFAULT_PATHEXT.to_owned() } else { raw };
+    resolve_in(token, &dirs, &spawnable_pathext(&raw))
+}
+
+/// Pure resolution core over given candidate directories and extensions.
+/// A token carrying a path separator or drive is resolved against the
+/// filesystem only, never against the directories.
+fn resolve_in(token: &str, dirs: &[PathBuf], exts: &[String]) -> Option<PathBuf> {
+    let carries_path = token.contains(['\\', '/', ':']);
+    let bases: Vec<PathBuf> = if carries_path {
+        vec![PathBuf::from(token)]
+    } else {
+        dirs.iter().map(|d| d.join(token)).collect()
+    };
+    for base in bases {
+        let Some(name) = base.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        // An explicit extension wins; extensionless names get the PATHEXT
+        // candidates only (an extensionless file is not an executable).
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(exts.len() + 1);
+        if name.contains('.') {
+            candidates.push(base.clone());
+        }
+        candidates.extend(
+            exts.iter()
+                .map(|ext| base.with_file_name(format!("{name}{ext}"))),
+        );
+        if let Some(found) = candidates.into_iter().find(|c| c.is_file()) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// PATHEXT entries CreateProcessW can run, in PATHEXT order.
+fn spawnable_pathext(raw: &str) -> Vec<String> {
+    raw.split(';')
+        .filter_map(|ext| {
+            let ext = ext.trim().to_ascii_lowercase();
+            let spawnable = ext
+                .strip_prefix('.')
+                .is_some_and(|suffix| SPAWNABLE_EXTS.contains(&suffix));
+            spawnable.then_some(ext)
+        })
+        .collect()
+}
+
 /// Spawn the monitored command via `CreateProcessW`.
 ///
 /// With a `job` the process is created suspended, assigned to the job, then
@@ -449,9 +519,20 @@ impl ProcessOps for WindowsBackend {
 /// job. Returns the pid and the process handle (kept for exit-code reads).
 fn spawn_process(argv: &[String], job: Option<&Job>) -> Result<(u32, HANDLE)> {
     let program = argv.first().context("empty command")?;
+    // Resolve the first token the way a shell would (cwd, PATH, PATHEXT):
+    // CreateProcessW with a null application name only appends `.exe` while
+    // searching, so shell shims like `gradle` -> `gradle.cmd` are never found.
+    // The resolved path is what CreateProcessW runs; for `.bat`/`.cmd` it
+    // internally wraps the command line with `%COMSPEC% /c`, so batch
+    // scripts run without an explicit cmd.exe wrapper.
+    let resolved = resolve_program(program);
+    let mut resolved_argv: Vec<String> = Vec::with_capacity(argv.len());
+    resolved_argv
+        .push(resolved.map_or_else(|| program.clone(), |p| p.to_string_lossy().into_owned()));
+    resolved_argv.extend(argv.iter().skip(1).cloned());
     // CreateProcessW may rewrite the command line: it must be a mutable,
     // null-terminated buffer.
-    let mut cmdline: Vec<u16> = build_command_line(argv)
+    let mut cmdline: Vec<u16> = build_command_line(&resolved_argv)
         .encode_utf16()
         .chain(once(0))
         .collect();
@@ -690,6 +771,8 @@ fn query_dos_device(letter: u8) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
     use super::*;
 
     #[test]
@@ -723,5 +806,85 @@ mod tests {
         let (name, exe) = image_name_parts(&image);
         assert_eq!(name, "cmd.exe");
         assert_eq!(exe.unwrap(), PathBuf::from(converted));
+    }
+
+    fn touch(dir: &std::path::Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, b"").unwrap();
+        p
+    }
+
+    #[test]
+    fn resolves_tokens_in_pathext_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        touch(dir, "prog.cmd");
+        touch(dir, "prog2.exe");
+        touch(dir, "prog2.cmd");
+        // An extensionless file is not an executable: the shell shim pattern
+        // (`gradle` next to `gradle.cmd`) must resolve to the batch file.
+        touch(dir, "prog");
+        touch(dir, "prog3.cmd");
+        touch(dir, "prog3.cmd.exe");
+        let exts = [".cmd".to_owned(), ".exe".to_owned()];
+
+        assert_eq!(
+            resolve_in("prog", &[dir.to_owned()], &exts),
+            Some(dir.join("prog.cmd"))
+        );
+        // PATHEXT order decides when several candidates exist.
+        assert_eq!(
+            resolve_in("prog2", &[dir.to_owned()], &exts),
+            Some(dir.join("prog2.cmd"))
+        );
+        // An explicitly named file wins over appended extensions.
+        assert_eq!(
+            resolve_in("prog3.cmd", &[dir.to_owned()], &exts),
+            Some(dir.join("prog3.cmd"))
+        );
+        // Directories are searched in order.
+        let other = tempfile::tempdir().unwrap();
+        touch(other.path(), "prog.exe");
+        let dirs = [other.path().to_owned(), dir.to_owned()];
+        assert_eq!(
+            resolve_in("prog", &dirs, &exts),
+            Some(other.path().join("prog.exe"))
+        );
+        // Tokens with a path separator or drive never search the directories.
+        let token = format!(r"{}\prog.cmd", dir.display());
+        assert_eq!(resolve_in(&token, &dirs, &exts), Some(dir.join("prog.cmd")));
+        assert_eq!(resolve_in(r"Z:\no\such\file.cmd", &dirs, &exts), None);
+    }
+
+    #[test]
+    fn pathext_filter_keeps_order_and_spawnable_only() {
+        assert_eq!(spawnable_pathext(".COM;.EXE;.BAT;.CMD;.VBS;.JS;.PS1"), [
+            ".com", ".exe", ".bat", ".cmd"
+        ]);
+        assert_eq!(spawnable_pathext(".PS1;.VBS"), Vec::<String>::new());
+        assert_eq!(spawnable_pathext(".CMD;.EXE"), [".cmd", ".exe"]);
+    }
+
+    #[test]
+    fn spawns_batch_scripts_with_explicit_paths() {
+        // Proves the full spawn path: a `.cmd` script runs through
+        // CreateProcessW's implicit cmd.exe wrapping, receives quoted args
+        // and propagates its exit code.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("prog.cmd");
+        let out = dir.path().join("out file.txt");
+        std::fs::write(&script, "@echo off\r\necho ok> \"%~1\"\r\nexit /b 7\r\n").unwrap();
+        let argv = [
+            script.to_string_lossy().into_owned(),
+            out.to_string_lossy().into_owned(),
+        ];
+        let (pid, handle) = spawn_process(&argv, None).unwrap();
+        assert_ne!(pid, 0);
+        // Safety: handle is a live owned process handle.
+        unsafe { WaitForSingleObject(handle, 10_000) };
+        assert_eq!(WindowsBackend::raw_exit_code(handle), Some(7));
+        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "ok");
+        // Safety: handle is owned and closed exactly once.
+        let _ = unsafe { CloseHandle(handle) };
     }
 }
