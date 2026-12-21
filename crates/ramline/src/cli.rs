@@ -4,11 +4,20 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// Upper bound for `--interval`, keeping the sampling interval representable
+/// on the monotonic clock and preventing overflow caught by the engine.
+const MAX_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 pub struct Cli {
     /// Sampling interval in milliseconds.
-    #[arg(short, long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(
+        short,
+        long,
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_INTERVAL_MS)
+    )]
     pub interval: u64,
     /// Kill the whole process tree once total RSS exceeds this size
     /// (e.g. 512M, 2G, 1048576).
@@ -89,6 +98,15 @@ pub fn parse_size(input: &str) -> Result<u64, SizeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_interval_out_of_range() {
+        let parse =
+            |value: &str| Cli::try_parse_from(["ramline", "--interval", value, "--", "true"]);
+        assert!(parse("0").is_err());
+        assert!(parse("86400001").is_err());
+        assert_eq!(parse("86400000").unwrap().interval, MAX_INTERVAL_MS);
+    }
 
     #[test]
     fn parses_plain_bytes() {

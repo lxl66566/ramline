@@ -4,6 +4,18 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context as _, Result};
 
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("ramline supports Windows and Linux only");
+
+/// Windows ETW flushes on a ~1 s timer, so a late Spawned can arrive after the
+/// last Exited.
+#[cfg(windows)]
+const DEFAULT_EXIT_GRACE_PERIOD: Duration = Duration::from_millis(1200);
+/// Non-Windows backends deliver promptly; a short window only absorbs
+/// tracepoint reorder around root exit.
+#[cfg(not(windows))]
+const DEFAULT_EXIT_GRACE_PERIOD: Duration = Duration::from_millis(100);
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 /// Platform-pure process-tree filter shared by the backends.
@@ -70,6 +82,10 @@ pub trait EventSource {
     /// Return the next pending event, waiting at most `timeout`.
     /// `None` means the timeout elapsed.
     fn recv_timeout(&mut self, timeout: Duration) -> Option<ProcessEvent>;
+    /// How long to keep collecting events after the tree appears empty.
+    fn exit_grace_period(&self) -> Duration {
+        DEFAULT_EXIT_GRACE_PERIOD
+    }
 }
 
 /// A single memory snapshot of one process, without a timestamp.

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use log::{debug, info, warn};
 
 use crate::{
@@ -17,11 +17,6 @@ use crate::{
 
 /// Exit code of the ramline process when the tree was killed by the limiter.
 pub const EXIT_CODE_KILLED: u8 = 3;
-
-/// How long to keep collecting events after the tree appears empty. ETW
-/// delivers events up to ~1 s late (its flush timer has 1 s granularity), so
-/// a late Spawned can arrive after the last Exited; cancelled by any Spawned.
-const GRACE_PERIOD: Duration = Duration::from_millis(1200);
 
 /// What to monitor.
 pub enum Target {
@@ -54,17 +49,24 @@ impl<'a> Engine<'a> {
     }
 
     pub fn run(self) -> Result<(Report, u8)> {
+        // Reject an unrepresentable interval before spawning anything.
+        Instant::now()
+            .checked_add(self.interval)
+            .context("sampling interval overflows the monotonic clock")?;
         // Validate monitoring preconditions (elevation, event session)
         // before spawning: a failure here must not leave an orphaned child.
         self.backend.preflight()?;
-        let root = match &self.target {
+        let (root, spawned) = match &self.target {
             Target::Spawn(argv) => {
                 let pid = self.backend.spawn_root(argv, self.max_rss)?;
                 info!("spawned `{}` (pid {pid})", argv.join(" "));
-                RootInfo {
-                    pid,
-                    ppid: std::process::id(),
-                }
+                (
+                    RootInfo {
+                        pid,
+                        ppid: std::process::id(),
+                    },
+                    true,
+                )
             },
             Target::Attach(pid) => {
                 info!("attaching to pid {pid}");
@@ -74,7 +76,7 @@ impl<'a> Engine<'a> {
                          reassigned); the software limiter stays active"
                     );
                 }
-                RootInfo { pid: *pid, ppid: 0 }
+                (RootInfo { pid: *pid, ppid: 0 }, false)
             },
         };
         let command = match &self.target {
@@ -82,7 +84,20 @@ impl<'a> Engine<'a> {
             Target::Attach(_) => Vec::new(),
         };
 
-        self.backend.start(root)?;
+        if let Err(e) = self.backend.start(root) {
+            // Do not leave the freshly spawned root running after start fails.
+            if spawned {
+                if let Err(kill_err) = self.backend.kill(root.pid) {
+                    warn!(
+                        "failed to terminate spawned root (pid {}) after start failure: \
+                         {kill_err:#}",
+                        root.pid
+                    );
+                }
+            }
+            return Err(e.context("failed to start monitoring"));
+        }
+        let grace_period = self.backend.exit_grace_period();
 
         let mut registry = Registry::new(root.pid);
         let mut totals: Vec<TotalSample> = Vec::new();
@@ -92,7 +107,10 @@ impl<'a> Engine<'a> {
         let mut root_exit_code: Option<i32> = None;
 
         let start = Instant::now();
-        let mut next_tick = start + self.interval;
+        let mut next_tick = start
+            .checked_add(self.interval)
+            .context("sampling interval overflows the monotonic clock")?;
+        let mut last_t_ms = 0u64;
         let killed = loop {
             // Drain events until the next tick is due.
             loop {
@@ -104,6 +122,7 @@ impl<'a> Engine<'a> {
                     break
                 };
                 let t = millis(start.elapsed());
+                last_t_ms = last_t_ms.max(t);
                 match event {
                     ProcessEvent::Spawned {
                         pid,
@@ -139,14 +158,21 @@ impl<'a> Engine<'a> {
             let t = start.elapsed();
             let t_ms = millis(t);
             let (total_rss, total_private, alive) = registry.sample_all(self.backend, t_ms);
-            totals.push(TotalSample {
-                t_ms,
-                rss_bytes: total_rss,
-                private_bytes: total_private,
-                alive_processes: alive,
-            });
-            peak_rss = peak_rss.max(total_rss);
-            peak_private = peak_private.max(total_private);
+            let tree_empty = registry.root_exited() && alive == 0;
+            // Empty grace ticks are wait time, not observation: omit their
+            // totals and keep the reported duration at the last activity.
+            let waiting_grace = tree_empty && grace_since.is_some();
+            if !waiting_grace {
+                totals.push(TotalSample {
+                    t_ms,
+                    rss_bytes: total_rss,
+                    private_bytes: total_private,
+                    alive_processes: alive,
+                });
+                peak_rss = peak_rss.max(total_rss);
+                peak_private = peak_private.max(total_private);
+                last_t_ms = t_ms;
+            }
 
             if should_kill(total_rss, self.max_rss) {
                 warn!("total RSS {total_rss} bytes exceeds limit, killing process tree");
@@ -158,16 +184,18 @@ impl<'a> Engine<'a> {
                 });
             }
 
-            if registry.root_exited()
-                && alive == 0
-                && grace_elapsed(&mut grace_since, Instant::now())
-            {
+            if tree_empty && exit_grace_elapsed(&mut grace_since, Instant::now(), grace_period) {
                 break None;
             }
-            next_tick += self.interval;
+            if !tree_empty {
+                grace_since = None;
+            }
+            let now = Instant::now();
+            next_tick = resync_next_tick(next_tick, now, self.interval)
+                .context("sampling interval overflows the monotonic clock")?;
         };
 
-        let duration_ms = millis(start.elapsed());
+        let duration_ms = last_t_ms;
         let job_peak = self.backend.job_peak_memory_bytes();
         let (outcome, exit_code) = if let Some(outcome) = killed {
             (outcome, EXIT_CODE_KILLED)
@@ -207,16 +235,28 @@ fn should_kill(total_rss: u64, max_rss: Option<u64>) -> bool {
 }
 
 /// Advance the post-exit grace window, called on ticks where the tree is
-/// empty. The first call starts the window; returns true once it has fully
-/// elapsed.
-fn grace_elapsed(grace_since: &mut Option<Instant>, now: Instant) -> bool {
+/// empty. A zero window ends immediately; otherwise the first call starts the
+/// window and returns true once it has fully elapsed.
+fn exit_grace_elapsed(grace_since: &mut Option<Instant>, now: Instant, grace: Duration) -> bool {
+    if grace.is_zero() {
+        return true;
+    }
     match *grace_since {
         None => {
             *grace_since = Some(now);
             false
         },
-        Some(t) => now.duration_since(t) >= GRACE_PERIOD,
+        Some(t) => now.duration_since(t) >= grace,
     }
+}
+
+/// Next sampling deadline. A tick that overran the interval is dropped instead
+/// of accumulating a catch-up backlog that busy-spins the event loop.
+fn resync_next_tick(previous: Instant, now: Instant, interval: Duration) -> Option<Instant> {
+    previous
+        .checked_add(interval)
+        .filter(|&next| next > now)
+        .or_else(|| now.checked_add(interval))
 }
 
 /// Classify a run that ended with an empty tree and no limiter kill.
@@ -266,6 +306,10 @@ fn millis(t: Duration) -> u64 {
 struct Registry {
     processes: Vec<ProcessSeries>,
     index: HashMap<u32, usize>,
+    /// Indices of live series; sampling and kill_all only visit these while
+    /// `processes` keeps the full report-ordered history.
+    active: Vec<usize>,
+    active_pos: HashMap<usize, usize>,
     root_pid: u32,
 }
 
@@ -274,7 +318,27 @@ impl Registry {
         Self {
             processes: Vec::new(),
             index: HashMap::new(),
+            active: Vec::new(),
+            active_pos: HashMap::new(),
             root_pid,
+        }
+    }
+
+    fn activate(&mut self, series: usize) {
+        let pos = self.active.len();
+        self.active.push(series);
+        self.active_pos.insert(series, pos);
+    }
+
+    fn deactivate(&mut self, series: usize) {
+        let Some(pos) = self.active_pos.remove(&series) else {
+            return;
+        };
+        if let Some(last) = self.active.pop() {
+            if pos < self.active.len() {
+                self.active[pos] = last;
+                self.active_pos.insert(last, pos);
+            }
         }
     }
 
@@ -289,8 +353,10 @@ impl Registry {
             // PID reuse: the exited series keeps its samples in
             // `processes`; the index is rebound to the fresh series below,
             // so sampling and kill_all cover the recycled process.
+            self.deactivate(i);
         }
-        self.index.insert(pid, self.processes.len());
+        let i = self.processes.len();
+        self.index.insert(pid, i);
         self.processes.push(ProcessSeries {
             pid,
             ppid,
@@ -301,15 +367,19 @@ impl Registry {
             final_commit_peak_bytes: None,
             samples: Vec::new(),
         });
+        self.activate(i);
     }
 
     fn on_exited(&mut self, pid: u32, t_ms: u64, commit_peak_bytes: Option<u64>) {
-        if let Some(p) = self.get_mut(pid) {
-            p.exit_ms = Some(t_ms);
-            if commit_peak_bytes.is_some() {
-                p.final_commit_peak_bytes = commit_peak_bytes;
-            }
+        let Some(&i) = self.index.get(&pid) else {
+            return;
+        };
+        let p = &mut self.processes[i];
+        p.exit_ms = Some(t_ms);
+        if commit_peak_bytes.is_some() {
+            p.final_commit_peak_bytes = commit_peak_bytes;
         }
+        self.deactivate(i);
     }
 
     /// Sample every alive process. A failed sample is treated as an exit: the
@@ -318,13 +388,15 @@ impl Registry {
     /// Returns (total rss, total private bytes, alive count).
     fn sample_all(&mut self, backend: &mut dyn Backend, t_ms: u64) -> (u64, u64, u32) {
         let (mut rss, mut private, mut alive) = (0, 0, 0);
-        for p in &mut self.processes {
-            if p.exit_ms.is_some() {
+        let active = std::mem::take(&mut self.active);
+        self.active_pos.clear();
+        for i in active {
+            if self.processes[i].exit_ms.is_some() {
                 continue;
             }
-            match backend.sample(p.pid) {
+            match backend.sample(self.processes[i].pid) {
                 Some(m) => {
-                    p.samples.push(Sample {
+                    self.processes[i].samples.push(Sample {
                         t_ms,
                         rss_bytes: m.rss_bytes,
                         private_bytes: m.private_bytes,
@@ -333,22 +405,26 @@ impl Registry {
                     rss += m.rss_bytes;
                     private += m.private_bytes;
                     alive += 1;
+                    self.activate(i);
                 },
-                None => p.exit_ms = Some(t_ms),
+                None => self.processes[i].exit_ms = Some(t_ms),
             }
         }
         (rss, private, alive)
     }
 
     fn kill_all(&mut self, backend: &mut dyn Backend, t_ms: u64) {
-        for p in &mut self.processes {
-            if p.exit_ms.is_some() {
+        let active = std::mem::take(&mut self.active);
+        self.active_pos.clear();
+        for i in active {
+            if self.processes[i].exit_ms.is_some() {
                 continue;
             }
-            if let Err(e) = backend.kill(p.pid) {
-                warn!("failed to kill pid {}: {e:#}", p.pid);
+            let pid = self.processes[i].pid;
+            if let Err(e) = backend.kill(pid) {
+                warn!("failed to kill pid {pid}: {e:#}");
             }
-            p.exit_ms = Some(t_ms);
+            self.processes[i].exit_ms = Some(t_ms);
         }
     }
 
@@ -360,10 +436,6 @@ impl Registry {
         self.index.get(&pid).map(|&i| &self.processes[i])
     }
 
-    fn get_mut(&mut self, pid: u32) -> Option<&mut ProcessSeries> {
-        self.index.get(&pid).map(|&i| &mut self.processes[i])
-    }
-
     fn into_processes(self) -> Vec<ProcessSeries> {
         self.processes
     }
@@ -371,7 +443,7 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
 
     use super::*;
     use crate::monitor::MemorySample;
@@ -380,6 +452,7 @@ mod tests {
         alive: HashSet<u32>,
         rss: u64,
         killed: Vec<u32>,
+        sampled: Vec<u32>,
     }
 
     impl crate::monitor::EventSource for FakeOps {
@@ -394,6 +467,7 @@ mod tests {
 
     impl crate::monitor::ProcessOps for FakeOps {
         fn sample(&mut self, pid: u32) -> Option<MemorySample> {
+            self.sampled.push(pid);
             self.alive.contains(&pid).then_some(MemorySample {
                 rss_bytes: self.rss,
                 private_bytes: self.rss / 2,
@@ -412,6 +486,67 @@ mod tests {
         }
     }
 
+    /// Event-source test double for full engine runs.
+    struct TestBackend {
+        ready: VecDeque<ProcessEvent>,
+        alive: bool,
+        grace: Duration,
+        fail_start: bool,
+        killed: Vec<u32>,
+    }
+
+    impl crate::monitor::EventSource for TestBackend {
+        fn start(&mut self, root: RootInfo) -> Result<()> {
+            if self.fail_start {
+                return Err(anyhow::anyhow!("start failed"));
+            }
+            self.ready.push_back(ProcessEvent::Spawned {
+                pid: root.pid,
+                ppid: root.ppid,
+                name: "root".to_owned(),
+                exe: None,
+                create_time: None,
+            });
+            Ok(())
+        }
+
+        fn recv_timeout(&mut self, timeout: Duration) -> Option<ProcessEvent> {
+            if let Some(event) = self.ready.pop_front() {
+                return Some(event);
+            }
+            std::thread::sleep(timeout);
+            None
+        }
+
+        fn exit_grace_period(&self) -> Duration {
+            self.grace
+        }
+    }
+
+    impl crate::monitor::ProcessOps for TestBackend {
+        fn spawn_root(&mut self, _argv: &[String], _max_rss: Option<u64>) -> Result<u32> {
+            Ok(42)
+        }
+
+        fn sample(&mut self, _pid: u32) -> Option<MemorySample> {
+            self.alive.then_some(MemorySample {
+                rss_bytes: 10,
+                private_bytes: 5,
+                page_faults: 1,
+            })
+        }
+
+        fn kill(&mut self, pid: u32) -> Result<()> {
+            self.killed.push(pid);
+            self.alive = false;
+            Ok(())
+        }
+
+        fn exit_code(&mut self, _pid: u32) -> Option<i32> {
+            Some(0)
+        }
+    }
+
     #[test]
     fn aggregates_totals_and_detects_exit_via_failed_sample() {
         let mut reg = Registry::new(1);
@@ -419,6 +554,7 @@ mod tests {
             alive: HashSet::from([1, 2]),
             rss: 100,
             killed: Vec::new(),
+            sampled: Vec::new(),
         };
         reg.on_spawned(1, 0, "root".to_owned(), None, 0);
         reg.on_spawned(2, 1, "child".to_owned(), None, 0);
@@ -448,6 +584,7 @@ mod tests {
             alive: HashSet::from([1, 2, 3]),
             rss: 100,
             killed: Vec::new(),
+            sampled: Vec::new(),
         };
         for pid in 1..=3 {
             reg.on_spawned(pid, 0, "p".to_owned(), None, 0);
@@ -470,12 +607,102 @@ mod tests {
     fn grace_period_must_fully_elapse() {
         let mut since = None;
         let t0 = Instant::now();
+        let period = Duration::from_millis(1200);
         // The first empty-tree tick starts the window.
-        assert!(!grace_elapsed(&mut since, t0));
+        assert!(!exit_grace_elapsed(&mut since, t0, period));
         assert_eq!(since, Some(t0));
         // Still within the window.
-        assert!(!grace_elapsed(&mut since, t0));
-        assert!(grace_elapsed(&mut since, t0 + GRACE_PERIOD));
+        assert!(!exit_grace_elapsed(&mut since, t0, period));
+        assert!(exit_grace_elapsed(&mut since, t0 + period, period));
+        // A zero window ends without recording a start time.
+        let mut since = None;
+        assert!(exit_grace_elapsed(&mut since, t0, Duration::ZERO));
+        assert_eq!(since, None);
+    }
+
+    #[test]
+    fn resync_drops_missed_ticks_instead_of_catching_up() {
+        let interval = Duration::from_millis(100);
+        let previous = Instant::now();
+        let now = previous + interval + Duration::from_millis(5);
+        assert_eq!(
+            resync_next_tick(previous, now, interval),
+            now.checked_add(interval)
+        );
+        let ahead = now + Duration::from_millis(50);
+        assert_eq!(
+            resync_next_tick(ahead, now, interval),
+            ahead.checked_add(interval)
+        );
+    }
+
+    #[test]
+    fn sample_all_skips_retired_processes() {
+        let mut reg = Registry::new(1);
+        let mut ops = FakeOps {
+            alive: HashSet::from([1]),
+            rss: 100,
+            killed: Vec::new(),
+            sampled: Vec::new(),
+        };
+        reg.on_spawned(1, 0, "root".to_owned(), None, 0);
+        for pid in 2..=100 {
+            reg.on_spawned(pid, 1, "child".to_owned(), None, 0);
+            reg.on_exited(pid, 1, None);
+        }
+        let (_, _, alive) = reg.sample_all(&mut ops, 200);
+        assert_eq!(alive, 1);
+        assert_eq!(ops.sampled, vec![1]);
+        // Report order and history are preserved.
+        assert_eq!(reg.processes.len(), 100);
+        assert_eq!(reg.processes[0].pid, 1);
+        assert_eq!(reg.processes[99].pid, 100);
+    }
+
+    #[test]
+    fn start_failure_kills_spawned_root() {
+        let mut backend = TestBackend {
+            ready: VecDeque::new(),
+            alive: true,
+            grace: Duration::ZERO,
+            fail_start: true,
+            killed: Vec::new(),
+        };
+        let result = Engine::new(
+            &mut backend,
+            Target::Spawn(vec!["fake".to_owned()]),
+            Duration::from_millis(10),
+            None,
+        )
+        .run();
+        let err = result.expect_err("start failure must propagate");
+        assert!(format!("{err:#}").contains("failed to start monitoring"));
+        assert_eq!(backend.killed, vec![42]);
+    }
+
+    #[test]
+    fn grace_wait_does_not_pollute_totals_or_duration() {
+        let mut backend = TestBackend {
+            ready: VecDeque::new(),
+            alive: false,
+            grace: Duration::from_millis(80),
+            fail_start: false,
+            killed: Vec::new(),
+        };
+        let (report, code) = Engine::new(
+            &mut backend,
+            Target::Spawn(vec!["fake".to_owned()]),
+            Duration::from_millis(10),
+            None,
+        )
+        .run()
+        .expect("engine run failed");
+        assert_eq!(code, 0);
+        assert_eq!(report.outcome, Outcome::Exited { code: Some(0) });
+        // Only the first empty-tree tick is recorded; grace-wait ticks are not.
+        assert_eq!(report.totals.len(), 1);
+        assert_eq!(report.totals[0].alive_processes, 0);
+        assert_eq!(report.summary.duration_ms, report.totals[0].t_ms);
     }
 
     #[test]
@@ -485,6 +712,7 @@ mod tests {
             alive: HashSet::from([1, 2]),
             rss: 100,
             killed: Vec::new(),
+            sampled: Vec::new(),
         };
         reg.on_spawned(1, 0, "root".to_owned(), None, 0);
         reg.on_spawned(2, 1, "old".to_owned(), None, 0);
