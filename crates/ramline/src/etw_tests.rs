@@ -10,8 +10,10 @@ use std::{
 };
 
 use windows::Win32::{
-    Foundation::{CloseHandle, STILL_ACTIVE},
-    System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    Foundation::{CloseHandle, WAIT_OBJECT_0},
+    System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    },
 };
 
 use crate::{
@@ -92,12 +94,19 @@ fn sampled_children(report: &Report) -> Vec<&crate::model::ProcessSeries> {
 }
 
 fn pid_is_dead(pid: u32) -> bool {
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+    let Ok(handle) = (unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }) else {
         return true;
     };
-    let mut code = 0u32;
-    let exited = unsafe { GetExitCodeProcess(handle, &raw mut code) }.is_ok()
-        && code != STILL_ACTIVE.0 as u32;
+    // WaitForSingleObject, not STILL_ACTIVE (259), distinguishes a live
+    // process from one that exited with code 259.
+    // Safety: handle is a live process handle opened with SYNCHRONIZE.
+    let exited = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
     let _ = unsafe { CloseHandle(handle) };
     exited
 }

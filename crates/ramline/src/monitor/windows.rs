@@ -24,7 +24,10 @@ use crossfire::{MTx, Rx, mpsc::List};
 use log::debug;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE, STILL_ACTIVE},
+        Foundation::{
+            CloseHandle, FILETIME, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
+            SetHandleInformation, WAIT_OBJECT_0,
+        },
         Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW},
         System::{
             Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
@@ -32,9 +35,9 @@ use windows::{
             Threading::{
                 CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess,
                 GetProcessTimes, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-                QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
-                TerminateProcess,
+                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES,
+                STARTUPINFOW, TerminateProcess, WaitForSingleObject,
             },
         },
         UI::Shell::IsUserAnAdmin,
@@ -50,7 +53,10 @@ mod helper;
 mod job;
 pub(crate) mod pipe;
 
-const BUF_LEN: u32 = 1024;
+/// Buffer size for `QueryDosDeviceW`; device paths are short.
+const DOS_DEVICE_BUF_LEN: u32 = 1024;
+/// Maximum Windows path length in UTF-16 code units, including the NUL.
+const MAX_IMAGE_PATH_CHARS: usize = 32_768;
 
 /// Windows backend. Process handles are opened lazily and cached per pid.
 pub struct WindowsBackend {
@@ -58,6 +64,12 @@ pub struct WindowsBackend {
     /// Pids whose Stop event was accepted; they are never re-opened by pid
     /// afterwards, since the pid may have been recycled.
     exited: HashSet<u32>,
+    /// Last observed creation time per pid, kept after stop so a late Start
+    /// for the same incarnation is rejected even when the process handle is
+    /// already gone.
+    creation_times: HashMap<u32, u64>,
+    /// Drive-letter to NT device path mapping, built on first Start.
+    drives: DriveMap,
     raw_tx: MTx<List<RawEvent>>,
     raw_rx: Rx<List<RawEvent>>,
     /// Filtered events waiting to be returned by `recv_timeout`.
@@ -83,6 +95,8 @@ impl WindowsBackend {
         Self {
             handles: HashMap::new(),
             exited: HashSet::new(),
+            creation_times: HashMap::new(),
+            drives: DriveMap::default(),
             raw_tx,
             raw_rx,
             ready: VecDeque::new(),
@@ -99,7 +113,7 @@ impl WindowsBackend {
         if let Some(handle) = self.handles.get(&pid) {
             return Some(*handle);
         }
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
         // Safety: the returned handle is owned by the cache and closed exactly once.
         let handle = unsafe { OpenProcess(access, false, pid) }.ok()?;
         self.handles.insert(pid, handle);
@@ -115,9 +129,11 @@ impl WindowsBackend {
 
     /// Resolve the image path of a process via its handle.
     fn query_image(handle: HANDLE) -> Option<(String, PathBuf)> {
-        let mut buf = [0u16; BUF_LEN as usize];
-        let mut len = BUF_LEN;
-        // Safety: buf is writable for BUF_LEN u16s and len is its in/out element count.
+        // Long paths can exceed MAX_PATH; the API limit is 32767 chars plus NUL.
+        let mut buf = vec![0u16; MAX_IMAGE_PATH_CHARS];
+        let mut len = u32::try_from(MAX_IMAGE_PATH_CHARS).ok()?;
+        // Safety: buf is writable for MAX_IMAGE_PATH_CHARS u16s and len is its
+        // in/out element count.
         unsafe {
             QueryFullProcessImageNameW(
                 handle,
@@ -134,10 +150,16 @@ impl WindowsBackend {
 
     /// Raw exit code; `None` while the process is still running.
     fn raw_exit_code(handle: HANDLE) -> Option<u32> {
+        // STILL_ACTIVE (259) is also a legal exit code, so liveness comes
+        // from the process handle's signaled state, not from the code value.
+        // Safety: handle is a live process handle opened with SYNCHRONIZE.
+        if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
+            return None;
+        }
         let mut code = 0u32;
         // Safety: handle is a live process handle; code is a valid out pointer.
         unsafe { GetExitCodeProcess(handle, &raw mut code) }.ok()?;
-        (code != STILL_ACTIVE.0 as u32).then_some(code)
+        Some(code)
     }
 
     /// Run one raw event through the tree filter and convert the accepted
@@ -161,22 +183,26 @@ impl WindowsBackend {
                     // re-resolve a pid that may have been recycled. The
                     // handle also feeds the PID-reuse guard.
                     let handle = self.handle(pid);
+                    let actual = handle.and_then(creation_time);
                     // PID-reuse guard: a Start delivered late can refer to a
                     // pid that already exited and was recycled by an
-                    // unrelated process.
-                    let stale = create_time.is_some_and(|expected| {
-                        handle
-                            .and_then(creation_time)
-                            .is_some_and(|actual| actual != expected)
+                    // unrelated process. When the handle is gone, compare
+                    // against the last creation time kept for that pid.
+                    let stale = create_time.is_some_and(|expected| match actual {
+                        Some(actual) => actual != expected,
+                        None => self.creation_times.get(&pid) == Some(&expected),
                     });
                     if stale {
                         debug!("ignoring stale Start for pid {pid}: creation time mismatch");
                         self.close(pid);
                         continue;
                     }
+                    if let Some(time) = create_time.or(actual) {
+                        self.creation_times.insert(pid, time);
+                    }
                     // A recycled pid is alive again.
                     self.exited.remove(&pid);
-                    let (name, exe) = image_name_parts(&image);
+                    let (name, exe) = self.drives.image_name_parts(&image);
                     self.ready.push_back(ProcessEvent::Spawned {
                         pid,
                         ppid,
@@ -190,6 +216,13 @@ impl WindowsBackend {
                     exit_code,
                     commit_peak_bytes,
                 } => {
+                    if let Some(actual) = self
+                        .handles
+                        .get(&pid)
+                        .and_then(|handle| creation_time(*handle))
+                    {
+                        self.creation_times.insert(pid, actual);
+                    }
                     self.exited.insert(pid);
                     // The process is gone: release the cached handle instead
                     // of keeping it until backend drop.
@@ -244,9 +277,16 @@ impl EventSource for WindowsBackend {
 
         // Register the root explicitly: its ETW Start (live or rundown) can
         // arrive up to ~1 s late, and the TreeFilter drops that duplicate.
-        let handle = self
-            .handle(root.pid)
-            .with_context(|| format!("cannot open root process (pid {})", root.pid))?;
+        // Spawn mode already holds the root's process handle.
+        let handle = match self.root {
+            Some((pid, handle)) if pid == root.pid => handle,
+            _ => self
+                .handle(root.pid)
+                .with_context(|| format!("cannot open root process (pid {})", root.pid))?,
+        };
+        if let Some(time) = creation_time(handle) {
+            self.creation_times.insert(root.pid, time);
+        }
         let (name, exe) = Self::query_image(handle)
             .map_or_else(|| (String::from("unknown"), None), |(n, e)| (n, Some(e)));
         self.ready.push_back(ProcessEvent::Spawned {
@@ -260,6 +300,9 @@ impl EventSource for WindowsBackend {
     }
 
     fn recv_timeout(&mut self, timeout: Duration) -> Option<ProcessEvent> {
+        if let Some(job) = &self.job {
+            job.poll_limit_events();
+        }
         let deadline = Instant::now().checked_add(timeout)?;
         loop {
             if let Some(event) = self.ready.pop_front() {
@@ -448,12 +491,15 @@ fn spawn_process(argv: &[String], job: Option<&Job>) -> Result<(u32, HANDLE)> {
         hStdError: unsafe { GetStdHandle(STD_ERROR_HANDLE) }.unwrap_or_default(),
         ..Default::default()
     };
+    // STARTF_USESTDHANDLES only propagates handles marked inheritable.
+    let inheritable =
+        InheritStdHandles::new(&[startup.hStdInput, startup.hStdOutput, startup.hStdError]);
     let creation_flags = CREATE_UNICODE_ENVIRONMENT
         | job.map_or(PROCESS_CREATION_FLAGS::default(), |_| CREATE_SUSPENDED);
     let mut pi = PROCESS_INFORMATION::default();
     // Safety: cmdline is a mutable null-terminated UTF-16 buffer; startup and
     // pi are valid in/out pointers.
-    unsafe {
+    let spawned = unsafe {
         CreateProcessW(
             PWSTR::null(), // application name resolved from the first command-line token
             Some(PWSTR(cmdline.as_mut_ptr())),
@@ -466,8 +512,9 @@ fn spawn_process(argv: &[String], job: Option<&Job>) -> Result<(u32, HANDLE)> {
             &raw const startup,
             &raw mut pi,
         )
-    }
-    .with_context(|| format!("failed to spawn `{program}`"))?;
+    };
+    drop(inheritable);
+    spawned.with_context(|| format!("failed to spawn `{program}`"))?;
 
     // On failure after CreateProcessW succeeded, never leave a suspended
     // process behind.
@@ -565,40 +612,120 @@ fn creation_time(handle: HANDLE) -> Option<u64> {
     Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
-/// Split an ETW `ImageName` (NT device path) into a process name and a Win32
-/// path. Falls back to the device path when no drive letter maps onto it.
-fn image_name_parts(image: &str) -> (String, Option<PathBuf>) {
-    if image.is_empty() {
-        return (String::from("unknown"), None);
-    }
-    let path = device_to_win32_path(image).unwrap_or_else(|| image.to_owned());
-    let exe = PathBuf::from(path);
-    let name = exe.file_name().map_or_else(
-        || String::from("unknown"),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    (name, Some(exe))
+/// Marks the three standard handles inheritable for one `CreateProcessW`
+/// call and restores their previous flags afterwards.
+struct InheritStdHandles {
+    handles: Vec<HANDLE>,
 }
 
-/// Convert an NT device path (`\Device\HarddiskVolumeX\...`) to a Win32 path
-/// using the current drive-letter mapping; `None` when no drive matches.
-fn device_to_win32_path(image: &str) -> Option<String> {
+impl InheritStdHandles {
+    fn new(handles: &[HANDLE]) -> Self {
+        let mut changed = Vec::new();
+        for &handle in handles {
+            if handle.is_invalid() {
+                continue;
+            }
+            let mut flags = 0u32;
+            // Safety: handle is a borrowed standard handle; flags is a valid
+            // out pointer.
+            if unsafe { GetHandleInformation(handle, &raw mut flags) }.is_err() {
+                continue;
+            }
+            if flags & HANDLE_FLAG_INHERIT.0 != 0 {
+                continue;
+            }
+            // Safety: handle is a live standard handle; only the inherit flag
+            // is changed.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+                .is_ok()
+            {
+                changed.push(handle);
+            }
+        }
+        Self { handles: changed }
+    }
+}
+
+impl Drop for InheritStdHandles {
+    fn drop(&mut self) {
+        for &handle in &self.handles {
+            // Safety: restore the non-inheritable state read in `new`.
+            let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
+        }
+    }
+}
+
+/// Drive-letter to NT device path mappings, built once per monitoring run.
+#[derive(Default)]
+struct DriveMap {
+    entries: Option<Vec<(char, String)>>,
+}
+
+impl DriveMap {
+    fn win32_path(&mut self, image: &str) -> Option<String> {
+        let entries = self.entries.get_or_insert_with(query_drive_mappings);
+        device_to_win32_path(image, entries)
+    }
+
+    /// Split an ETW `ImageName` (NT device path) into a process name and a
+    /// Win32 path. Falls back to the device path when no drive letter maps
+    /// onto it.
+    fn image_name_parts(&mut self, image: &str) -> (String, Option<PathBuf>) {
+        if image.is_empty() {
+            return (String::from("unknown"), None);
+        }
+        let path = self.win32_path(image).unwrap_or_else(|| image.to_owned());
+        let exe = PathBuf::from(path);
+        let name = exe.file_name().map_or_else(
+            || String::from("unknown"),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        (name, Some(exe))
+    }
+}
+
+/// Snapshot the current drive-letter to NT device path mappings.
+fn query_drive_mappings() -> Vec<(char, String)> {
     // Safety: no preconditions; returns a drive bitmask.
     let drives = unsafe { GetLogicalDrives() };
+    let mut mappings = Vec::new();
     for i in 0..26u8 {
         if drives & (1 << i) == 0 {
             continue;
         }
         let letter = b'A' + i;
-        let Some(device) = query_dos_device(letter) else {
-            continue;
-        };
-        if image
-            .get(..device.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&device))
-        {
-            return Some(format!("{}:{}", char::from(letter), &image[device.len()..]));
+        if let Some(device) = query_dos_device(letter) {
+            mappings.push((char::from(letter), device));
         }
+    }
+    mappings
+}
+
+/// Convert an NT device path (`\Device\HarddiskVolumeX\...`) to a Win32 path
+/// using `mappings`; `None` when no drive matches or the match is only a
+/// longer device name sharing the prefix (`HarddiskVolume10` vs
+/// `HarddiskVolume1`).
+fn device_to_win32_path(image: &str, mappings: &[(char, String)]) -> Option<String> {
+    if !image.starts_with(r"\Device\") {
+        return None;
+    }
+    let bytes = image.as_bytes();
+    for (letter, device) in mappings {
+        let device_bytes = device.as_bytes();
+        if device_bytes.is_empty() || bytes.len() < device_bytes.len() {
+            continue;
+        }
+        if !bytes[..device_bytes.len()].eq_ignore_ascii_case(device_bytes) {
+            continue;
+        }
+        // The next character must end the device path or start a component.
+        if bytes
+            .get(device_bytes.len())
+            .is_some_and(|&byte| byte != b'\\')
+        {
+            continue;
+        }
+        return Some(format!("{letter}:{}", &image[device_bytes.len()..]));
     }
     None
 }
@@ -607,20 +734,19 @@ fn device_to_win32_path(image: &str) -> Option<String> {
 /// `QueryDosDeviceW`.
 fn query_dos_device(letter: u8) -> Option<String> {
     let name = [u16::from(letter), u16::from(b':'), 0];
-    let mut buf = [0u16; BUF_LEN as usize];
-    // Safety: name is null-terminated; buf is writable for BUF_LEN u16s.
+    let mut buf = [0u16; DOS_DEVICE_BUF_LEN as usize];
+    // Safety: name is null-terminated; buf is writable for
+    // DOS_DEVICE_BUF_LEN u16s.
     let len = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut buf)) } as usize;
     if len == 0 {
         return None;
     }
-    let s = String::from_utf16_lossy(&buf[..len.min(BUF_LEN as usize)]);
+    let s = String::from_utf16_lossy(&buf[..len.min(DOS_DEVICE_BUF_LEN as usize)]);
     Some(s.trim_end_matches('\0').to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::Threading::WaitForSingleObject;
-
     use super::*;
 
     #[test]
@@ -649,11 +775,30 @@ mod tests {
         let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
         let device = query_dos_device(sys_drive.as_bytes()[0]).unwrap();
         let image = format!(r"{device}\Windows\System32\cmd.exe");
-        let converted = device_to_win32_path(&image).unwrap();
+        let mut drives = DriveMap::default();
+        let converted = drives.win32_path(&image).unwrap();
         assert_eq!(converted, format!(r"{sys_drive}\Windows\System32\cmd.exe"));
-        let (name, exe) = image_name_parts(&image);
+        let (name, exe) = drives.image_name_parts(&image);
         assert_eq!(name, "cmd.exe");
         assert_eq!(exe.unwrap(), PathBuf::from(converted));
+    }
+
+    #[test]
+    fn device_prefix_requires_a_path_boundary() {
+        let mappings = [('C', r"\Device\HarddiskVolume1".to_owned())];
+        assert_eq!(
+            device_to_win32_path(r"\Device\HarddiskVolume1\Windows\x.exe", &mappings),
+            Some(r"C:\Windows\x.exe".to_owned())
+        );
+        // `HarddiskVolume10` must not match `HarddiskVolume1`.
+        assert_eq!(
+            device_to_win32_path(r"\Device\HarddiskVolume10\Windows\x.exe", &mappings),
+            None
+        );
+        assert_eq!(
+            device_to_win32_path(r"\Device\HarddiskVolume1", &mappings),
+            Some("C:".to_owned())
+        );
     }
 
     fn touch(dir: &std::path::Path, name: &str) -> PathBuf {
