@@ -147,6 +147,41 @@ fn discovers_spawned_children() {
 }
 
 #[test]
+fn threads_are_filtered_in_the_kernel() {
+    // Sequential thread create/join: the new-task program drops each
+    // CLONE_THREAD task before the ring, so neither the report nor the
+    // kernel event counters see the burst. Without the filter every thread
+    // would be emitted and tracked as a process.
+    let script = "import threading\nfor _ in range(1000):\n    t = \
+                  threading.Thread(target=lambda: None)\n    t.start()\n    t.join()";
+    let mut backend = LinuxBackend::new();
+    let argv = vec!["python3".to_owned(), "-c".to_owned(), script.to_owned()];
+    let (report, exit_code) = Engine::new(
+        &mut backend,
+        Target::Spawn(argv),
+        Duration::from_millis(50),
+        None,
+    )
+    .run()
+    .expect("engine run failed");
+    assert_eq!(exit_code, 0);
+    assert_eq!(
+        report.processes.len(),
+        1,
+        "threads leaked into the report: {:#?}",
+        report.processes
+    );
+    let (attempted, dropped) = backend.event_stats().expect("EVENT_STATS map unreadable");
+    assert_eq!(dropped, 0, "events were dropped in the ring buffer");
+    // The burst alone contributes 1000 fork events without the kernel
+    // filter; leave headroom for unrelated system-wide forks and exits.
+    assert!(
+        attempted < 400,
+        "thread creations reached the kernel event counters: {attempted} attempted"
+    );
+}
+
+#[test]
 fn event_stats_counter_is_readable() {
     // The kernel-side attempted/dropped counters must be readable; forcing
     // an actual ring overflow is not attempted here.

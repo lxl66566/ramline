@@ -10,9 +10,12 @@ use aya_ebpf::{
 };
 use ramline_ebpf_common::{EventKind, ExitEvent, ForkEvent, StatKind};
 
-// Sized for fork bursts: the fork tracepoint fires for every clone
-// system-wide, threads included (the record carries no child tgid, so
-// thread filtering happens in userspace).
+/// `CLONE_THREAD` of the clone(2) flag set: the new task is a thread of the
+/// creating process. Only thread-group leaders are tracked, so thread
+/// creation is dropped before the ring buffer.
+const CLONE_THREAD: u64 = 0x0001_0000;
+
+// Sized for process-fork bursts; thread creation never reaches the ring.
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 
@@ -22,23 +25,27 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 static EVENT_STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(2, 0);
 
 #[tracepoint]
-pub fn sched_process_fork(ctx: TracePointContext) -> u32 {
-    u32::from(try_fork(&ctx).is_err())
+pub fn task_newtask(ctx: TracePointContext) -> u32 {
+    u32::from(try_newtask(&ctx).is_err())
 }
 
 /// Field offsets follow the tracepoint record layout, see
-/// `/sys/kernel/tracing/events/sched/sched_process_fork/format`.
-fn try_fork(ctx: &TracePointContext) -> Result<(), i32> {
-    let child_pid: i32 = unsafe { ctx.read_at(20)? };
+/// `/sys/kernel/tracing/events/task/task_newtask/format`.
+fn try_newtask(ctx: &TracePointContext) -> Result<(), i32> {
+    let clone_flags: u64 = unsafe { ctx.read_at(32)? };
+    if clone_flags & CLONE_THREAD != 0 {
+        return Ok(());
+    }
+    let child_pid: i32 = unsafe { ctx.read_at(8)? };
+    // `fork_idle` clones have no pid and are not processes userspace sees.
+    if child_pid <= 0 {
+        return Ok(());
+    }
     // The current task is the parent; report its thread-group id so a fork
     // from a non-leader thread still attaches to the tracked process.
     let parent_tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
-    // child_comm is a `__data_loc` field: low 16 bits are the offset of the
-    // string data from the record start.
-    let comm_loc: u32 = unsafe { ctx.read_at(16)? };
-    let comm_off = (comm_loc & 0xffff) as usize;
     let mut comm = [0u8; 16];
-    let src = unsafe { ctx.as_ptr().add(comm_off) } as *const u8;
+    let src = unsafe { ctx.as_ptr().add(12) } as *const u8;
     unsafe { bpf_probe_read_kernel_str_bytes(src, &mut comm)? };
     let fork_time_ns = unsafe { bpf_ktime_get_boot_ns() };
     emit(ForkEvent {

@@ -1,8 +1,10 @@
 //! Linux backend: eBPF tracepoints (aya) for process-tree discovery, /proc
 //! for sampling, pidfd for termination.
 //!
-//! Discovery attaches to sched/sched_process_fork and
-//! sched/sched_process_exit. Unlike the Windows ETW session there is no
+//! Discovery attaches to task/task_newtask and sched/sched_process_exit.
+//! The new-task tracepoint carries the clone flags, so thread creation
+//! (`CLONE_THREAD`) is dropped in the kernel and never reaches userspace;
+//! every fork event is a thread-group leader. Unlike the Windows ETW session there is no
 //! capture-state rundown equivalent, so attach mode seeds the
 //! already-running descendants from a one-shot /proc scan at `start()`.
 //! Events flow through a ring buffer to a dedicated thread running a
@@ -35,10 +37,10 @@ use std::{
     process::Child,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::{JoinHandle, sleep},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -56,11 +58,6 @@ use super::{EventSource, MemorySample, ProcessEvent, ProcessOps, RootInfo, tree:
 /// eBPF object compiled from the ramline-ebpf crate by build.rs.
 const EBPF_OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/ramline"));
 
-/// Maximum number of unconfirmed potential parent pids parked while waiting
-/// for a child fork event.
-const PENDING_SPAWN_LIMIT: usize = 1024;
-/// Unconfirmed potential parents older than this are dropped when pruning.
-const PENDING_SPAWN_TTL: Duration = Duration::from_secs(10);
 /// Minimum interval between repeated I/O or drop warnings.
 const WARN_INTERVAL: Duration = Duration::from_secs(1);
 /// Interval between repeated reports of a stopped event thread.
@@ -75,11 +72,6 @@ enum RawEvent {
         ppid: u32,
         name: String,
         fork_time_ns: u64,
-        /// False when `/proc/<pid>/status` could not confirm a thread-group
-        /// leader (the task vanished or could not be read): the pid is still
-        /// offered to the tree filter as a potential parent, but is not
-        /// reported until a child event needs it.
-        confirmed: bool,
     },
     Exit {
         pid: u32,
@@ -157,15 +149,6 @@ struct ProcHandle {
     last_sample: Option<MemorySample>,
 }
 
-/// A potential parent whose `/proc/<pid>/status` read failed when its fork
-/// event was parsed. It is reported only if a child fork event references it.
-struct PendingSpawn {
-    ppid: u32,
-    name: String,
-    fork_time_ns: u64,
-    seen: Instant,
-}
-
 /// Linux backend.
 pub struct LinuxBackend {
     raw_tx: MTx<List<RawEvent>>,
@@ -175,7 +158,6 @@ pub struct LinuxBackend {
     filter: Option<TreeFilter<RawEvent>>,
     session: Option<EbpfSession>,
     procs: HashMap<u32, ProcHandle>,
-    pending_spawns: HashMap<u32, PendingSpawn>,
     /// Spawn-mode root child, kept for `exit_code` and reaped on drop.
     root_child: Option<Child>,
     /// cgroup enforcing the OS-level memory limit (spawn mode with
@@ -203,7 +185,6 @@ impl LinuxBackend {
             filter: None,
             session: None,
             procs: HashMap::new(),
-            pending_spawns: HashMap::new(),
             root_child: None,
             cgroup: None,
             event_error: Arc::new(Mutex::new(None)),
@@ -280,67 +261,21 @@ impl LinuxBackend {
                 ppid,
                 name,
                 fork_time_ns,
-                confirmed,
-            } => {
-                if !confirmed {
-                    self.park_pending_spawn(pid, PendingSpawn {
-                        ppid,
-                        name,
-                        fork_time_ns,
-                        seen: Instant::now(),
-                    });
-                    return None;
-                }
-                self.flush_pending_ancestors(ppid);
-                self.emit_spawn(pid, ppid, &name, fork_time_ns)
-                    .then_some(pid)
-            },
+            } => self
+                .emit_spawn(pid, ppid, &name, fork_time_ns)
+                .then_some(pid),
             RawEvent::Exit { pid } => {
-                let was_pending = self.pending_spawns.remove(&pid).is_some();
                 self.procs.remove(&pid);
-                if !was_pending {
-                    self.ready.push_back(ProcessEvent::Exited {
-                        pid,
-                        // The exit tracepoint reports no exit code; the root's
-                        // code comes from the spawned Child instead.
-                        exit_code: None,
-                        // No commit-peak equivalent on Linux.
-                        commit_peak_bytes: None,
-                    });
-                }
+                self.ready.push_back(ProcessEvent::Exited {
+                    pid,
+                    // The exit tracepoint reports no exit code; the root's
+                    // code comes from the spawned Child instead.
+                    exit_code: None,
+                    // No commit-peak equivalent on Linux.
+                    commit_peak_bytes: None,
+                });
                 None
             },
-        }
-    }
-
-    /// Park an unconfirmed potential parent, bounding the map when the event
-    /// stream contains many vanished short-lived tasks.
-    fn park_pending_spawn(&mut self, pid: u32, pending: PendingSpawn) {
-        if self.pending_spawns.len() >= PENDING_SPAWN_LIMIT {
-            self.pending_spawns
-                .retain(|_, p| p.seen.elapsed() < PENDING_SPAWN_TTL);
-            if self.pending_spawns.len() >= PENDING_SPAWN_LIMIT {
-                warn!(
-                    "pending potential-parent table is full; dropping unconfirmed fork for pid \
-                     {pid}"
-                );
-                return;
-            }
-        }
-        self.pending_spawns.insert(pid, pending);
-    }
-
-    /// Report unconfirmed ancestors of `ppid` (child before parent ordering)
-    /// before the child itself.
-    fn flush_pending_ancestors(&mut self, mut ppid: u32) {
-        let mut chain = Vec::new();
-        while let Some(pending) = self.pending_spawns.remove(&ppid) {
-            let next = pending.ppid;
-            chain.push((ppid, pending));
-            ppid = next;
-        }
-        for (pid, pending) in chain.into_iter().rev() {
-            let _ = self.emit_spawn(pid, pending.ppid, &pending.name, pending.fork_time_ns);
         }
     }
 
@@ -492,7 +427,7 @@ impl EventSource for LinuxBackend {
         validate_tracepoint_formats()?;
         let mut ebpf = Ebpf::load(EBPF_OBJECT).context("failed to load the eBPF object")?;
         for (program_name, category, event) in [
-            ("sched_process_fork", "sched", "sched_process_fork"),
+            ("task_newtask", "task", "task_newtask"),
             ("sched_process_exit", "sched", "sched_process_exit"),
         ] {
             let program: &mut TracePoint = ebpf
@@ -846,8 +781,7 @@ fn run_event_loop(
     })
 }
 
-/// Parse one ring buffer record; `None` for malformed records and for events
-/// of non-leader tasks (threads), which ramline does not track.
+/// Parse one ring buffer record; `None` for malformed records.
 // pid/ppid are the domain names; similar_names does not apply here
 #[allow(clippy::similar_names)]
 fn parse_record(bytes: &[u8]) -> Option<RawEvent> {
@@ -863,20 +797,11 @@ fn parse_record(bytes: &[u8]) -> Option<RawEvent> {
         return None;
     }
     let (ppid, fork_time_ns, name) = parse_fork_payload(bytes)?;
-    // The fork tracepoint fires for threads too and carries no child tgid;
-    // only thread-group leaders are tracked. A vanished task stays a
-    // potential parent for its children.
-    let confirmed = match task_kind(pid) {
-        TaskKind::Leader => true,
-        TaskKind::Thread => return None,
-        TaskKind::Unknown => false,
-    };
     Some(RawEvent::Fork {
         pid,
         ppid,
         name,
         fork_time_ns,
-        confirmed,
     })
 }
 
@@ -904,124 +829,6 @@ fn field_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_ne_bytes(
         bytes.get(offset..offset + 8)?.try_into().ok()?,
     ))
-}
-
-enum TaskKind {
-    Leader,
-    Thread,
-    Unknown,
-}
-
-/// Open `/proc/<pid>/<subfile>` without allocating a path string.
-fn open_proc_subfile(pid: u32, subfile: &[u8]) -> io::Result<File> {
-    let mut path = [0u8; 48];
-    path[..6].copy_from_slice(b"/proc/");
-    let mut pos = 6;
-    let mut digits = [0u8; 10];
-    let mut len = 0;
-    let mut n = pid;
-    if n == 0 {
-        digits[0] = b'0';
-        len = 1;
-    }
-    while n > 0 {
-        digits[len] = b'0' + (n % 10) as u8;
-        n /= 10;
-        len += 1;
-    }
-    for i in (0..len).rev() {
-        path[pos] = digits[i];
-        pos += 1;
-    }
-    path[pos] = b'/';
-    pos += 1;
-    path[pos..pos + subfile.len()].copy_from_slice(subfile);
-    pos += subfile.len();
-    path[pos] = 0;
-    let path = CStr::from_bytes_with_nul(&path[..=pos])
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid /proc path"))?;
-    // Safety: path is NUL-terminated; flags are valid.
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // Safety: fd is freshly returned by open and owned by the File.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-/// Classify `pid` from `/proc/<pid>/status` Tgid; reads only the head of the
-/// file into a stack buffer. Unknown (vanished or unreadable) is kept
-/// distinct from a confirmed leader.
-fn task_kind(pid: u32) -> TaskKind {
-    let mut file = match open_proc_subfile(pid, b"status") {
-        Ok(file) => file,
-        Err(e) => {
-            warn_status_read(pid, &e);
-            return TaskKind::Unknown;
-        },
-    };
-    let mut buf = [0u8; 512];
-    let mut filled = 0;
-    loop {
-        if filled == buf.len() {
-            return TaskKind::Unknown;
-        }
-        match file.read(&mut buf[filled..]) {
-            Ok(0) => return TaskKind::Unknown,
-            Ok(n) => {
-                filled += n;
-                if let Some(tgid) = tgid_from_status(&buf[..filled]) {
-                    return if tgid == pid { TaskKind::Leader } else { TaskKind::Thread };
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
-            Err(e) => {
-                warn_status_read(pid, &e);
-                return TaskKind::Unknown;
-            },
-        }
-    }
-}
-
-/// Parse the `Tgid:` line from complete lines of a `/proc/<pid>/status`
-/// prefix.
-fn tgid_from_status(bytes: &[u8]) -> Option<u32> {
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        let Some(line) = line.strip_suffix(b"\n") else {
-            continue;
-        };
-        let Some(value) = line.strip_prefix(b"Tgid:") else {
-            continue;
-        };
-        let value = std::str::from_utf8(value).ok()?;
-        return value.trim().parse().ok();
-    }
-    None
-}
-
-/// Rate-limited warning for `/proc/<pid>/status` read failures other than
-/// process disappearance.
-fn warn_status_read(pid: u32, err: &io::Error) {
-    static LAST_WARN_MS: AtomicU64 = AtomicU64::new(0);
-    if is_gone(err) {
-        return;
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let now = u64::try_from(now).unwrap_or(u64::MAX);
-    let last = LAST_WARN_MS.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 1000 {
-        return;
-    }
-    if LAST_WARN_MS
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    warn!("failed to read /proc/{pid}/status: {err}");
 }
 
 /// Name (comm) and exe path of a live process, best effort.
@@ -1217,17 +1024,23 @@ struct FieldSpec {
 /// Validate that the running kernel's tracepoint formats match the offsets
 /// hardcoded in the eBPF programs in `ramline-ebpf`.
 fn validate_tracepoint_formats() -> Result<()> {
-    const FORK: &[ExpectedField] = &[
+    const NEWTASK: &[ExpectedField] = &[
         ExpectedField {
-            name: "child_comm",
-            offset: 16,
+            name: "pid",
+            offset: 8,
             size: 4,
-            data_loc: true,
+            data_loc: false,
         },
         ExpectedField {
-            name: "child_pid",
-            offset: 20,
-            size: 4,
+            name: "comm",
+            offset: 12,
+            size: 16,
+            data_loc: false,
+        },
+        ExpectedField {
+            name: "clone_flags",
+            offset: 32,
+            size: 8,
             data_loc: false,
         },
     ];
@@ -1237,11 +1050,14 @@ fn validate_tracepoint_formats() -> Result<()> {
         size: 1,
         data_loc: false,
     }];
-    for (event, expected) in [("sched_process_fork", FORK), ("sched_process_exit", EXIT)] {
-        let path = tracepoint_format_path("sched", event)?;
+    for (category, event, expected) in [
+        ("task", "task_newtask", NEWTASK),
+        ("sched", "sched_process_exit", EXIT),
+    ] {
+        let path = tracepoint_format_path(category, event)?;
         let text = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        validate_tracepoint_format("sched", event, &text, expected)?;
+        validate_tracepoint_format(category, event, &text, expected)?;
     }
     Ok(())
 }
@@ -1446,41 +1262,45 @@ mod tests {
 
     #[test]
     fn validates_tracepoint_formats() {
-        let fork_format = "name: sched_process_fork\n\tfield:unsigned short \
-                           common_type;\toffset:0;\tsize:2;\tsigned:0;\n\tfield:int \
-                           common_pid;\toffset:4;\tsize:4;\tsigned:1;\n\tfield:__data_loc char[] \
-                           parent_comm;\toffset:8;\tsize:4;\tsigned:0;\n\tfield:pid_t \
-                           parent_pid;\toffset:12;\tsize:4;\tsigned:1;\n\tfield:__data_loc char[] \
-                           child_comm;\toffset:16;\tsize:4;\tsigned:0;\n\tfield:pid_t \
-                           child_pid;\toffset:20;\tsize:4;\tsigned:1;\n";
+        let newtask_format = "name: task_newtask\n\tfield:unsigned short \
+                              common_type;\toffset:0;\tsize:2;\tsigned:0;\n\tfield:int \
+                              common_pid;\toffset:4;\tsize:4;\tsigned:1;\n\tfield:pid_t \
+                              pid;\toffset:8;\tsize:4;\tsigned:1;\n\tfield:char \
+                              comm[16];\toffset:12;\tsize:16;\tsigned:0;\n\tfield:u64 \
+                              clone_flags;\toffset:32;\tsize:8;\tsigned:0;\n\tfield:short \
+                              oom_score_adj;\toffset:40;\tsize:2;\tsigned:1;\n";
         let expected = [
             ExpectedField {
-                name: "child_comm",
-                offset: 16,
-                size: 4,
-                data_loc: true,
-            },
-            ExpectedField {
-                name: "child_pid",
-                offset: 20,
+                name: "pid",
+                offset: 8,
                 size: 4,
                 data_loc: false,
             },
+            ExpectedField {
+                name: "comm",
+                offset: 12,
+                size: 16,
+                data_loc: false,
+            },
+            ExpectedField {
+                name: "clone_flags",
+                offset: 32,
+                size: 8,
+                data_loc: false,
+            },
         ];
-        validate_tracepoint_format("sched", "sched_process_fork", fork_format, &expected)
+        validate_tracepoint_format("task", "task_newtask", newtask_format, &expected)
             .expect("current layout should validate");
 
-        let old_layout = fork_format
-            .replace("__data_loc char[] child_comm", "char child_comm[16]")
-            .replace("offset:16;\tsize:4", "offset:16;\tsize:16");
-        let err = validate_tracepoint_format("sched", "sched_process_fork", &old_layout, &expected)
-            .expect_err("fixed char[] layout must be rejected");
-        assert!(format!("{err:#}").contains("child_comm"));
-
-        let missing = fork_format.replace("child_pid", "other_pid");
-        let err = validate_tracepoint_format("sched", "sched_process_fork", &missing, &expected)
+        let old_layout = newtask_format.replace("clone_flags;", "flags;");
+        let err = validate_tracepoint_format("task", "task_newtask", &old_layout, &expected)
             .expect_err("missing field must be rejected");
-        assert!(format!("{err:#}").contains("child_pid"));
+        assert!(format!("{err:#}").contains("clone_flags"));
+
+        let moved = newtask_format.replace("offset:32;", "offset:24;");
+        let err = validate_tracepoint_format("task", "task_newtask", &moved, &expected)
+            .expect_err("moved field must be rejected");
+        assert!(format!("{err:#}").contains("clone_flags"));
     }
 
     #[test]
@@ -1497,14 +1317,6 @@ mod tests {
         assert_eq!(boot_ns_to_ticks(1_000_000_000, 100), 100);
         assert_eq!(boot_ns_to_ticks(9_999_999, 100), 0);
         assert_eq!(boot_ns_to_ticks(10_000_000, 100), 1);
-    }
-
-    #[test]
-    fn tgid_parser_requires_a_complete_line() {
-        let status = b"Name:\tpython3\nTgid:\t123\nVmRSS:\t 1 kB\n";
-        assert_eq!(tgid_from_status(status), Some(123));
-        assert_eq!(tgid_from_status(b"Name:\tpython3\nTgid:\t12"), None);
-        assert_eq!(tgid_from_status(b"Name:\tpython3\n"), None);
     }
 
     #[test]
