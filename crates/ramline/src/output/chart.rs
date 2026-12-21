@@ -58,7 +58,8 @@ pub fn write_chart(report: &Report, path: &Path, limit_bytes: Option<u64>) -> Re
 
     // One thin line per process, capped at the top N by peak RSS.
     let mut processes: Vec<_> = report.processes.iter().collect();
-    processes.sort_by_key(|p| Reverse(p.samples.iter().map(|s| s.rss_bytes).max().unwrap_or(0)));
+    processes
+        .sort_by_cached_key(|p| Reverse(p.samples.iter().map(|s| s.rss_bytes).max().unwrap_or(0)));
     for (i, p) in processes.into_iter().take(MAX_PROCESS_SERIES).enumerate() {
         let style = Palette99::pick(i).stroke_width(1);
         chart

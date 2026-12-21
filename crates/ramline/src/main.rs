@@ -54,6 +54,9 @@ fn run(cli: &Cli) -> Result<u8> {
         cli.max_memory,
     )
     .run()?;
+    // Release backend resources (event session, helper, cgroup/job) before
+    // writing potentially large outputs.
+    drop(backend);
 
     // An output failure must not mask the run's exit code.
     if let Some(path) = &cli.json {

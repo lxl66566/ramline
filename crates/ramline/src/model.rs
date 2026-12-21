@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 /// The full monitoring report, serialized as the JSON output.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -26,7 +26,10 @@ pub struct ProcessSeries {
     /// Parent pid; 0 when unknown (attach mode).
     pub ppid: u32,
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_exe"
+    )]
     pub exe: Option<PathBuf>,
     /// Milliseconds since monitoring start when the process was first seen.
     pub spawn_ms: u64,
@@ -93,6 +96,19 @@ pub struct Summary {
     pub job_peak_memory_bytes: Option<u64>,
 }
 
+/// Serialize a possibly non-UTF-8 path lossily; a raw path byte sequence that
+/// is not valid UTF-8 would otherwise fail the whole report serialization.
+#[allow(clippy::ref_option)]
+fn serialize_exe<S>(exe: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match exe {
+        Some(path) => serializer.serialize_some(&path.to_string_lossy()),
+        None => serializer.serialize_none(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +166,38 @@ mod tests {
         let json = serde_json::to_string_pretty(&report).unwrap();
         let parsed: Report = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, report);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serializes_non_utf8_exe_lossily() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+        let exe = PathBuf::from(OsString::from_vec(vec![b'/', b't', 0xff, b'x']));
+        let report = Report {
+            command: Vec::new(),
+            root_pid: 1,
+            processes: vec![ProcessSeries {
+                pid: 1,
+                ppid: 0,
+                name: "p".to_owned(),
+                exe: Some(exe),
+                spawn_ms: 0,
+                exit_ms: None,
+                final_commit_peak_bytes: None,
+                samples: Vec::new(),
+            }],
+            totals: Vec::new(),
+            outcome: Outcome::Exited { code: Some(0) },
+            summary: Summary {
+                peak_total_rss_bytes: 0,
+                peak_total_private_bytes: 0,
+                duration_ms: 0,
+                job_peak_memory_bytes: None,
+            },
+        };
+        let json = serde_json::to_string(&report)
+            .expect("non-UTF-8 exe path must not fail report serialization");
+        assert!(json.contains("/t\u{fffd}x"));
     }
 }
