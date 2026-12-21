@@ -16,6 +16,10 @@ pub enum EventKind {
 pub struct ForkEvent {
     pub kind: EventKind,
     pub pid: u32,
+    /// `CLOCK_BOOTTIME` nanoseconds read at the fork tracepoint. The child's
+    /// `/proc/<pid>/stat` starttime is at or before this timestamp; a later
+    /// starttime means the pid was recycled before userspace opened it.
+    pub fork_time_ns: u64,
     /// Parent thread-group id.
     pub ppid: u32,
     /// NUL-padded `comm` of the forked process.
@@ -42,8 +46,8 @@ pub enum StatKind {
 }
 
 // The userspace reader parses the ring buffer records by fixed offsets; keep
-// the layouts stable and dense (no padding).
-const _: () = assert!(size_of::<ForkEvent>() == 28);
-const _: () = assert!(align_of::<ForkEvent>() == 4);
+// the field orders stable and the offsets identical on both sides.
+const _: () = assert!(size_of::<ForkEvent>() == 40);
+const _: () = assert!(align_of::<ForkEvent>() == 8);
 const _: () = assert!(size_of::<ExitEvent>() == 8);
 const _: () = assert!(align_of::<ExitEvent>() == 4);

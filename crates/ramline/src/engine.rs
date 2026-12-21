@@ -261,9 +261,9 @@ fn resync_next_tick(previous: Instant, now: Instant, interval: Duration) -> Opti
 
 /// Classify a run that ended with an empty tree and no limiter kill.
 ///
-/// When the OS backstop (job object / cgroup) trips, the OS kills the tree
-/// between two samples and the engine only observes all-dead; the backend
-/// reports the trip through `os_limit_tripped`.
+/// When the OS backstop (Windows job object / Linux cgroup) trips between two
+/// samples, the engine observes all-dead and the backend confirms the trip
+/// through `os_limit_tripped`.
 fn classify_natural_end(
     os_limit_tripped: bool,
     duration_ms: u64,

@@ -3,7 +3,10 @@
 //! --no-run` and run the produced test binary as root.
 
 use std::{
+    ffi::CString,
     fs,
+    os::unix::ffi::OsStrExt as _,
+    path::{Path, PathBuf},
     process::Command,
     thread::sleep,
     time::{Duration, Instant},
@@ -12,7 +15,7 @@ use std::{
 use crate::{
     engine::{EXIT_CODE_KILLED, Engine, Target},
     model::{Outcome, Report},
-    monitor::linux::LinuxBackend,
+    monitor::{EventSource as _, ProcessEvent, ProcessOps as _, RootInfo, linux::LinuxBackend},
 };
 
 const MB: u64 = 1 << 20;
@@ -111,8 +114,10 @@ fn cgroup_enforces_limit() {
         .summary
         .job_peak_memory_bytes
         .expect("cgroup memory.peak missing from summary");
+    // The sampler may kill the tree just before the cgroup reaches the exact
+    // limit, so accept a small margin below it.
     assert!(
-        peak >= 49 * MB,
+        peak >= 45 * MB,
         "cgroup peak {peak} bytes, expected near the 50 MB limit"
     );
     for p in &report.processes {
@@ -160,6 +165,93 @@ fn event_stats_counter_is_readable() {
     assert!(dropped <= attempted);
 }
 
+/// Target directory for the page-cache test: prefer the workspace target
+/// directory, then the system temp directory, requiring a non-tmpfs
+/// filesystem because tmpfs pages are unreclaimable and could trip a real
+/// OOM kill.
+fn page_cache_test_dir() -> PathBuf {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.ancestors().nth(2).unwrap_or(manifest_dir);
+    let target = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            if dir.is_absolute() { dir } else { workspace_root.join(dir) }
+        },
+        None => workspace_root.join("target"),
+    };
+    let _ = fs::create_dir_all(&target);
+    if !is_tmpfs(&target) {
+        return target;
+    }
+    let fallback = std::env::temp_dir();
+    if !is_tmpfs(&fallback) {
+        return fallback;
+    }
+    panic!(
+        "page cache test needs a non-tmpfs directory (tried {} and {})",
+        target.display(),
+        fallback.display()
+    );
+}
+
+fn is_tmpfs(path: &Path) -> bool {
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // Safety: path is NUL-terminated and stat is a valid out pointer.
+    if unsafe { libc::statfs(path.as_ptr(), &raw mut stat) } != 0 {
+        return false;
+    }
+    stat.f_type == TMPFS_MAGIC
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[test]
+fn exit_event_reports_process_tgid_when_last_thread_is_not_leader() {
+    // The process leader exits first via pthread_exit while a worker thread
+    // lives on; the exit tracepoint fires on the worker and must report the
+    // process tgid rather than the worker tid.
+    let script = "import ctypes, threading, time\nlibc = ctypes.CDLL(None)\nt = \
+                  threading.Thread(target=lambda: \
+                  time.sleep(0.3))\nt.start()\nlibc.pthread_exit(None)";
+    let mut backend = LinuxBackend::new();
+    backend.preflight().expect("eBPF preflight failed");
+    let root = backend
+        .spawn_root(
+            &["python3".to_owned(), "-c".to_owned(), script.to_owned()],
+            None,
+        )
+        .expect("failed to spawn parser process");
+    backend
+        .start(RootInfo {
+            pid: root,
+            ppid: std::process::id(),
+        })
+        .expect("failed to start backend");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_exit = false;
+    while Instant::now() < deadline {
+        let Some(event) = backend.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        if let ProcessEvent::Exited { pid, .. } = event {
+            if pid == root {
+                saw_exit = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_exit,
+        "exit event for process tgid {root} was not delivered"
+    );
+}
+
 #[test]
 fn page_cache_at_limit_is_not_os_limit_trip() {
     // Writing a file larger than memory.max charges page cache to the
@@ -167,15 +259,23 @@ fn page_cache_at_limit_is_not_os_limit_trip() {
     // reclaims the cache, so no OOM kill happens and the clean exit must
     // classify as exited. memory.peak stays informational.
     let limit = 64 * MB;
-    let dir = std::env::var("CARGO_TARGET_DIR")
-        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/target").to_owned());
-    let file = format!("{dir}/ramline-cache-test.bin");
-    // 300 MB on a real filesystem; tmpfs is unreclaimable and could trip a
-    // real OOM kill.
-    let script =
-        format!("dd if=/dev/zero of={file} bs=1M count=300 status=none; rm -f {file}; true");
+    let dir = page_cache_test_dir();
+    let file = tempfile::Builder::new()
+        .prefix("ramline-cache-test-")
+        .suffix(".bin")
+        .tempfile_in(&dir)
+        .expect("failed to create page cache test file");
+    let path = file.path().to_str().expect("test path is not UTF-8");
+    let path = shell_quote(path);
+    // 300 MB on a real filesystem; the dd failure must fail the test rather
+    // than being swallowed.
+    let script = format!("dd if=/dev/zero of={path} bs=1M count=300 status=none && rm -f {path}");
     let (report, exit_code) = run_engine(&["bash", "-c", &script], Some(limit));
-    assert_eq!(report.outcome, Outcome::Exited { code: Some(0) });
+    assert_eq!(
+        report.outcome,
+        Outcome::Exited { code: Some(0) },
+        "page cache setup command failed: {report:#?}"
+    );
     assert_eq!(exit_code, 0);
     let peak = report
         .summary

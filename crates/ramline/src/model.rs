@@ -79,8 +79,8 @@ pub enum Outcome {
 #[serde(rename_all = "snake_case")]
 pub enum KillReason {
     MemoryLimitExceeded,
-    /// The job object's OS-enforced commit limit killed the tree before the
-    /// engine's limiter observed it (job peak commit reached the limit).
+    /// The OS-enforced memory limit tripped before the engine's limiter
+    /// observed it: Windows job memory-limit event or Linux cgroup OOM kill.
     OsJobLimit,
 }
 

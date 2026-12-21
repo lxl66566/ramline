@@ -1,5 +1,10 @@
 # Independent review: ramline Linux backend
 
+> **Status note (2026-12-21 follow-up):** this document is the original independent review of the
+> first Linux backend commits and is kept for history. Its findings were addressed in subsequent
+> commits; see "Current status after the 2026-12-21 code review" at the end for resolutions and
+> corrections to the historical details (test-binary path, ring size, record layout, test count).
+
 Commits under review: 9e0c681 (tree-filter refactor), 40425d5 (eBPF backend), 041b320 (cgroup).
 Reviewer: independent; did not write the code. Reviewed on the target host (NixOS, kernel 7.2.6-zen2, nightly 1.102, bpf-linker 0.13.0).
 
@@ -85,3 +90,34 @@ Windows parity gap (ETW Stop carries the exit code). The exit tracepoint has no 
 ## Verdict
 
 **No-ship** for the Linux milestone until M1–M3 land. The core design (tracepoints + ringbuf, pinned dir fd + pidfd, cgroup backstop, faithful refactor) is sound and well-tested; the gaps are in failure-mode observability (M1), outcome correctness (M2), and deliverability (M3).
+
+## Current status after the 2026-12-21 code review
+
+The full review is `REVIEW.md`; this section records how the historical findings above stand now.
+
+| Historical finding | Status |
+|---|---|
+| M1 silent ring-buffer loss / no accounting | Fixed: `EVENT_STATS` per-CPU `Attempted`/`Dropped` counters in `ramline-ebpf`, periodic warning from `LinuxBackend::recv_timeout` (at most once per second) and a total warning in `EbpfSession::drop`. The ring is 1 MiB, not 256 KiB. |
+| M2 `memory.peak` misclassification | Fixed: `os_limit_tripped` reads `memory.events` `oom_kill`; `memory.peak` is informational only. |
+| M3 Linux CI red by construction | Still workflow-level: `.github/workflows/` changes are outside the Linux backend files; see `REVIEW.md`. |
+| m4 cgroup cleanup kills raw pids | Fixed: `Cgroup::drop` writes `cgroup.kill`. |
+| m5 cgroup directory leak on `memory.max` failure | Fixed: directory is removed on every create failure; names include pid and nanosecond timestamp to avoid collisions with stale directories from crashed runs. |
+| m6 pidfd silent degradation | Fixed: `preflight()` probes `pidfd_open(getpid())` and fails with guidance. |
+| m7 attach exit code | Fixed in the engine: a finished attach run without a kill reports `Exited { code: null }` and exits 0 (documented in README). |
+| m8 README reproducibility | Historical; README now documents the build-dir test-binary layout and a reproducible bpf-linker install. |
+| n1 `scan_tree` BFS comment | Fixed: depth-first with a visited set and adjacency map. |
+| n2 `TreeFilter::seed` dead-code attribute | Fixed: `#[cfg_attr(windows, allow(dead_code))]`. |
+| n3 16 bytes wasted on exit records | Fixed: `ExitEvent` is a separate 8-byte record. |
+| n4 `group_dead` field | Field is used for thread-group exit filtering; the exit event now reports the process tgid (not the exiting thread's tid). |
+
+Corrections to the historical observations: the event record is `ForkEvent` (not `ProcEvent`), currently
+40 bytes including a `CLOCK_BOOTTIME` fork timestamp used to reject recycled pids; `ExitEvent` is 8
+bytes; `ebpf_tests` contains 8 live tests, all passing on kernel 7.2 as root. `preflight()` now also
+validates the tracepoint formats under tracefs (`/sys/kernel/tracing/events` or
+`/sys/kernel/debug/tracing/events`) against the eBPF program's field offsets and fails with an
+explicit error on unsupported layouts. README needs a follow-up from the docs lane for the raised
+minimum kernel (5.8+ for `bpf_ktime_get_boot_ns`; 5.19+ still required for `--max-memory`), the
+format validation/tracefs requirement, the new cgroup directory naming and the tgid exit semantics.
+
+Verification after the fixes: `cargo nextest run` (30 passed), `cargo nextest run --features
+admin-tests -E 'test(ebpf_tests::)' --test-threads=1` (8 passed as root).

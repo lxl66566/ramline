@@ -67,6 +67,21 @@ impl<E: Event> TreeFilter<E> {
         self.live.extend(pids);
     }
 
+    /// Drop a pid that the caller rejected after tree filtering (for example,
+    /// the opened process turned out to be a recycled pid). Its parked
+    /// descendants are discarded and the pid stops being a valid parent.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn forget(&mut self, pid: u32) {
+        let was_live = self.live.remove(&pid);
+        self.stopped.remove(&pid);
+        if let Some(parent) = self.parked.remove(&pid) {
+            self.remove_pid_from_bucket(parent, pid);
+        }
+        if was_live {
+            self.discard_bucket(pid);
+        }
+    }
+
     /// Feed one raw event; tree-member events are appended to `out` in order.
     pub fn on_event(&mut self, raw: E, out: &mut Vec<E>) {
         let mut work = Vec::new();
@@ -415,6 +430,20 @@ mod tests {
         assert!(filter.parked.is_empty());
         assert_eq!(filter.pending_len, 0);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn forget_rejects_a_stale_pid_and_its_parked_children() {
+        let mut filter = TreeFilter::new(1);
+        let mut out = Vec::new();
+        filter.on_event(start(2, 1), &mut out);
+        filter.forget(2);
+        // A recycled process with the forgotten pid must not adopt children.
+        filter.on_event(start(3, 2), &mut out);
+        filter.on_event(stop(2), &mut out);
+        assert_eq!(pids(&out), vec![2]);
+        assert!(!filter.live.contains(&2));
+        assert!(filter.pending.is_empty());
     }
 
     #[test]

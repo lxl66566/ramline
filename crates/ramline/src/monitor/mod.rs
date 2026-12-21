@@ -157,6 +157,7 @@ pub fn default_backend() -> impl Backend {
 
 /// Construct the backend for the current platform.
 #[cfg(target_os = "linux")]
+#[must_use]
 pub fn default_backend() -> impl Backend {
     linux::LinuxBackend::new()
 }
