@@ -70,7 +70,7 @@ Linux builds also need a nightly toolchain with `rust-src` and `bpf-linker`; `bu
 cargo install bpf-linker --locked --version 0.13.0 --no-default-features --features llvm-23
 ```
 
-bpf-linker links against LLVM through llvm-config. The LLVM major version must be at least as new as the LLVM rustc uses for bitcode, and llvm-config must be discoverable on PATH or via `LLVM_SYS_231_PREFIX`. On NixOS use `llvmPackages_23`, put the dev output's llvm-config on PATH and set `LLVM_SYS_231_LIBDIR` to the lib output.
+bpf-linker links against LLVM. The LLVM major version must be at least as new as the LLVM rustc uses for bitcode, and the development package (`llvm-23-dev` on Debian/Ubuntu) must be installed. bpf-linker's build script locates LLVM through `llvm-config` on PATH or `LLVM_PREFIX`, while llvm-sys uses `LLVM_SYS_231_PREFIX`; on NixOS point `LLVM_PREFIX` at the lib output and set `LLVM_SYS_231_PREFIX` and `LLVM_SYS_231_LIBDIR` accordingly.
 
 `ramline-etw-helper` is gated behind the `etw-helper` feature, which only the Windows release archives enable. `cargo build --features etw-helper` builds it locally; on other targets it exits with an error.
 

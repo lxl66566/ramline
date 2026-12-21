@@ -29,6 +29,8 @@ jobs:
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           sudo ./llvm.sh 23
+          # llvm.sh only installs the runtime; bpf-linker needs llvm-config and headers.
+          sudo apt-get install -y llvm-23-dev
       - name: cache bpf-linker
         id: bpf-linker
         uses: actions/cache@v4
@@ -38,6 +40,7 @@ jobs:
       - name: install bpf-linker
         if: steps.bpf-linker.outputs.cache-hit != 'true'
         env:
+          LLVM_PREFIX: /usr/lib/llvm-23
           LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
         run: cargo install bpf-linker --locked --version 0.13.0 --no-default-features --features llvm-23
       - name: cargo fmt
