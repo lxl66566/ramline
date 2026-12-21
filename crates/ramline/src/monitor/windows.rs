@@ -30,14 +30,17 @@ use windows::{
         },
         Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW},
         System::{
-            Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+            Console::{
+                GetConsoleWindow, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+                STD_OUTPUT_HANDLE,
+            },
             ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
             Threading::{
-                CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess,
-                GetProcessTimes, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES,
-                STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+                GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_CREATION_FLAGS,
+                PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
+                STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
             },
         },
         UI::Shell::IsUserAnAdmin,
@@ -495,7 +498,14 @@ fn spawn_process(argv: &[String], job: Option<&Job>) -> Result<(u32, HANDLE)> {
     let inheritable =
         InheritStdHandles::new(&[startup.hStdInput, startup.hStdOutput, startup.hStdError]);
     let creation_flags = CREATE_UNICODE_ENVIRONMENT
-        | job.map_or(PROCESS_CREATION_FLAGS::default(), |_| CREATE_SUSPENDED);
+        | job.map_or(PROCESS_CREATION_FLAGS::default(), |_| CREATE_SUSPENDED)
+        // A console-less parent (service, daemon, piped test harness) would
+        // otherwise give the monitored command its own console window.
+        | if unsafe { GetConsoleWindow() }.0.is_null() {
+            CREATE_NO_WINDOW
+        } else {
+            PROCESS_CREATION_FLAGS::default()
+        };
     let mut pi = PROCESS_INFORMATION::default();
     // Safety: cmdline is a mutable null-terminated UTF-16 buffer; startup and
     // pi are valid in/out pointers.

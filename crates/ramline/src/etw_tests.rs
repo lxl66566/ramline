@@ -4,6 +4,7 @@
 
 use std::{
     fmt::Write as _,
+    os::windows::process::CommandExt as _,
     process::Command,
     thread::sleep,
     time::{Duration, Instant},
@@ -23,6 +24,8 @@ use crate::{
 };
 
 const MB: u64 = 1 << 20;
+/// Keep helper processes silent when the test binary has no console.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Monitor `argv` with the engine and return its report and exit code.
 fn run_engine(argv: &[&str], max_memory: Option<u64>) -> (Report, u8) {
@@ -51,8 +54,8 @@ fn spawn_children_argv(n: usize, mb: u64, secs: u32) -> [String; 4] {
     for _ in 0..n {
         let _ = write!(
             script,
-            "$ids += (Start-Process powershell -ArgumentList '-NoProfile','-Command','{inner}' \
-             -PassThru).Id; "
+            "$ids += (Start-Process powershell -WindowStyle Hidden -ArgumentList \
+             '-NoProfile','-Command','{inner}' -PassThru).Id; "
         );
     }
     script.push_str("Wait-Process -Id $ids");
@@ -73,7 +76,8 @@ fn spawn_chain_argv(depth: usize, mb: u64, secs: u32) -> [String; 4] {
         // Single quotes are doubled for each extra nesting level.
         let escaped = script.replace('\'', "''");
         script = format!(
-            "Start-Process powershell -ArgumentList '-NoProfile','-Command','{escaped}' -Wait"
+            "Start-Process powershell -WindowStyle Hidden -ArgumentList \
+             '-NoProfile','-Command','{escaped}' -Wait"
         );
     }
     [
@@ -145,6 +149,7 @@ fn discovers_spawned_children() {
     // The session must be stopped when the backend is dropped.
     let out = Command::new("logman")
         .args(["query", "-ets"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .expect("logman query failed");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -229,15 +234,17 @@ fn captures_shortlived_commit_peak() {
     // The child allocates ~30 MB and exits immediately; it lives less than
     // the ETW notification latency, so its commit peak at exit may be its
     // only memory data point.
-    let script = "Start-Process powershell -ArgumentList '-NoProfile','-Command','$x = New-Object \
-                  byte[] 30MB' -Wait";
+    let script = "Start-Process powershell -WindowStyle Hidden -ArgumentList \
+                  '-NoProfile','-Command','$x = New-Object byte[] 30MB' -Wait";
     let argv = ["powershell", "-NoProfile", "-Command", script];
     let (report, _) = run_engine(&argv, None);
 
+    // The root's hidden console adds a conhost.exe child; pick the
+    // powershell child that allocates.
     let child = report
         .processes
         .iter()
-        .find(|p| p.pid != report.root_pid)
+        .find(|p| p.pid != report.root_pid && p.name.starts_with("powershell"))
         .expect("short-lived child missing from the report");
     let peak = child
         .final_commit_peak_bytes
@@ -255,11 +262,12 @@ fn attach_mode_discovers_existing_children() {
     // the provider rundown (event 15).
     let child = alloc_script(50, 5);
     let script = format!(
-        "Start-Process powershell -ArgumentList '-NoProfile','-Command','{child}'; Start-Sleep \
-         -Seconds 4"
+        "Start-Process powershell -WindowStyle Hidden -ArgumentList \
+         '-NoProfile','-Command','{child}'; Start-Sleep -Seconds 4"
     );
     let mut root = Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .expect("failed to spawn tree");
     sleep(Duration::from_millis(1500));
