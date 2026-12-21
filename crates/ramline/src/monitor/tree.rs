@@ -247,10 +247,8 @@ impl<E: Event> TreeFilter<E> {
         } else {
             return;
         };
-        if !still_present {
-            if let Some(bucket) = self.pending.remove(&parent) {
-                self.order.remove(&bucket.seq);
-            }
+        if !still_present && let Some(bucket) = self.pending.remove(&parent) {
+            self.order.remove(&bucket.seq);
         }
     }
 

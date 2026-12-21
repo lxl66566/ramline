@@ -86,14 +86,11 @@ impl<'a> Engine<'a> {
 
         if let Err(e) = self.backend.start(root) {
             // Do not leave the freshly spawned root running after start fails.
-            if spawned {
-                if let Err(kill_err) = self.backend.kill(root.pid) {
-                    warn!(
-                        "failed to terminate spawned root (pid {}) after start failure: \
-                         {kill_err:#}",
-                        root.pid
-                    );
-                }
+            if spawned && let Err(kill_err) = self.backend.kill(root.pid) {
+                warn!(
+                    "failed to terminate spawned root (pid {}) after start failure: {kill_err:#}",
+                    root.pid
+                );
             }
             return Err(e.context("failed to start monitoring"));
         }
@@ -334,11 +331,11 @@ impl Registry {
         let Some(pos) = self.active_pos.remove(&series) else {
             return;
         };
-        if let Some(last) = self.active.pop() {
-            if pos < self.active.len() {
-                self.active[pos] = last;
-                self.active_pos.insert(last, pos);
-            }
+        if let Some(last) = self.active.pop()
+            && pos < self.active.len()
+        {
+            self.active[pos] = last;
+            self.active_pos.insert(last, pos);
         }
     }
 

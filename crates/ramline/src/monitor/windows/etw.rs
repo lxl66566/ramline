@@ -80,7 +80,6 @@ impl Drop for EtwTrace {
         log::info!("stopping the ETW session");
         drop(self.trace.take());
         log::info!("ETW session stopped");
-        // No let-chains: rust-version is 1.85.
         if let Some(thread) = self.thread.take() {
             log::info!("joining the ETW processing thread");
             if let Err(e) = thread.join() {

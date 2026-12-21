@@ -50,10 +50,10 @@ pub fn run() -> u8 {
         },
     };
     spdlog::default_logger().flush();
-    if code == 0 {
-        if let Some(path) = &log_path {
-            let _ = std::fs::remove_file(path);
-        }
+    if code == 0
+        && let Some(path) = &log_path
+    {
+        let _ = std::fs::remove_file(path);
     }
     code
 }

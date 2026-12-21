@@ -7,7 +7,7 @@ default-members = ["crates/ramline"]
 [workspace.package]
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.85"
+rust-version = "1.98"
 homepage     = "https://github.com/lxl66566/ramline"
 repository   = "https://github.com/lxl66566/ramline"
 license      = "MIT OR Apache-2.0"
@@ -19,7 +19,7 @@ aya-build           = "0.2.1"
 aya-ebpf            = "0.3.0"
 cargo_metadata      = "0.23"
 clap                = { version = "4.6", features = ["derive"] }
-crossfire           = { package = "youpipe-crossfire", version = "0.10" }
+crossfire           = { package = "youpipe-crossfire", version = "0.11" }
 ferrisetw2          = "2"
 libc                = "0.2"
 log                 = "0.4"
@@ -27,12 +27,12 @@ plotters            = { version = "0.3.7", default-features = false, features = 
 ramline-ebpf-common = { path = "crates/ramline-ebpf-common", version = "0.1.0" }
 serde               = { version = "1", features = ["derive"] }
 serde_json          = "1"
-spdlog-rs           = { version = "0.5", features = ["flexible-string", "log"] }
+spdlog-rs           = { version = "0.6", features = ["flexible-string", "log"] }
 tempfile            = "3"
 thiserror           = "2"
 tokio               = { version = "1", features = ["net", "rt", "time"] }
 which               = "8"
-windows             = { version = "0.62.2", features = [
+windows             = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
