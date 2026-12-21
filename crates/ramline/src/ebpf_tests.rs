@@ -274,11 +274,11 @@ fn exit_event_reports_process_tgid_when_last_thread_is_not_leader() {
         let Some(event) = backend.recv_timeout(Duration::from_millis(100)) else {
             continue;
         };
-        if let ProcessEvent::Exited { pid, .. } = event {
-            if pid == root {
-                saw_exit = true;
-                break;
-            }
+        if let ProcessEvent::Exited { pid, .. } = event
+            && pid == root
+        {
+            saw_exit = true;
+            break;
         }
     }
     assert!(

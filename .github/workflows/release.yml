@@ -13,7 +13,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       # Linux targets: build.rs compiles the eBPF crate via aya-build, which
@@ -60,5 +60,3 @@ jobs:
             aarch64-unknown-linux-musl
             x86_64-unknown-linux-musl
             x86_64-unknown-linux-gnu
-            aarch64-apple-darwin
-            x86_64-apple-darwin

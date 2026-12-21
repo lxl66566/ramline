@@ -104,10 +104,10 @@ struct EbpfSession {
 impl Drop for EbpfSession {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            if let Err(e) = thread.join() {
-                error!("eBPF event thread panicked: {e:?}");
-            }
+        if let Some(thread) = self.thread.take()
+            && let Err(e) = thread.join()
+        {
+            error!("eBPF event thread panicked: {e:?}");
         }
         if let Some(ebpf) = &self.ebpf {
             report_dropped_events(ebpf);
@@ -452,10 +452,10 @@ impl EventSource for LinuxBackend {
             let shutdown = Arc::clone(&shutdown);
             let event_error = Arc::clone(&event_error);
             std::thread::spawn(move || {
-                if let Err(e) = run_event_loop(ring_buf, tx, shutdown) {
-                    if let Ok(mut slot) = event_error.lock() {
-                        *slot = Some(format!("{e:#}"));
-                    }
+                if let Err(e) = run_event_loop(ring_buf, tx, shutdown)
+                    && let Ok(mut slot) = event_error.lock()
+                {
+                    *slot = Some(format!("{e:#}"));
                 }
             })
         };
@@ -769,10 +769,10 @@ fn run_event_loop(
             };
             let mut guard = readiness.context("ring buffer poll failed")?;
             while let Some(item) = ring_buf.next() {
-                if let Some(raw) = parse_record(&item) {
-                    if tx.send(raw).is_err() {
-                        return Ok(()); // backend dropped
-                    }
+                if let Some(raw) = parse_record(&item)
+                    && tx.send(raw).is_err()
+                {
+                    return Ok(()); // backend dropped
                 }
             }
             guard.clear_ready();
